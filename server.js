@@ -14,6 +14,14 @@ const groq = new Groq({
   apiKey: process.env.GROQ_API_KEY
 });
 
+const CHAT_MODEL = "openai/gpt-oss-20b";
+const ALLOWED_ACTIONS = ["whatsapp", "call", "open_app", "navigate"];
+const ALLOWED_MIME_TYPES = ["image/jpeg", "image/png", "image/webp"];
+const VISION_MODELS = [
+  "qwen/qwen3.8-27b",
+  "meta-llama/llama-4-scout-17b-16e-instruct"
+];
+
 let chatHistory = [
   {
     role: "system",
@@ -59,157 +67,96 @@ Examples:
 "what is the capital of France" -> NO_ACTION
 "tell me a joke" -> NO_ACTION`;
 
-app.get("/", (req, res) => {
-  res.send("Vamshi backend is running");
-});
+function parseActionResponse(raw) {
+  if (!raw) return null;
 
-app.post("/chat", async (req, res) => {
-  try {
-    const message = String(req.body.message || "").trim();
+  // Strip optional ```json ... ``` fences BEFORE checking for "{"
+  const cleaned = raw
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/, "")
+    .trim();
 
-    if (!message) {
-      return res.status(400).json({
-        reply: "Please send a message."
-      });
-    }
-
-    chatHistory.push({
-      role: "user",
-      content: message
-    });
-
-    if (chatHistory.length > 21) {
-      chatHistory = [
-        chatHistory[0],
-        ...chatHistory.slice(-20)
-      ];
-    }
-
-    const response = await groq.chat.completions.create({
-      model: "openai/gpt-oss-20b",
-      messages: chatHistory
-    });
-
-    const reply = response.choices?.[0]?.message?.content ||
-      "I could not create a reply.";
-
-    chatHistory.push({
-      role: "assistant",
-      content: reply
-    });
-
-    res.json({
-      reply: reply
-    });
-  } catch (error) {
-    console.error("Chat error:", error);
-
-    res.status(500).json({
-      reply: "Sorry, my brain is temporarily unavailable."
-    });
+  if (!cleaned.startsWith("{")) {
+    return null;
   }
-});
 
-app.post("/action", async (req, res) => {
+  const parsed = JSON.parse(cleaned);
+
+  if (!ALLOWED_ACTIONS.includes(parsed.action)) {
+    return null;
+  }
+
+  return {
+    type: parsed.action,
+    contact: typeof parsed.contact === "string" ? parsed.contact : "",
+    message: typeof parsed.message === "string" ? parsed.message : "",
+    app: typeof parsed.app === "string" ? parsed.app : "",
+    destination: typeof parsed.destination === "string" ? parsed.destination : ""
+  };
+}
+
+async function detectAction(message) {
   try {
-    const message = String(req.body.message || "").trim();
-
-    if (!message) {
-      return res.status(400).json({
-        action: null
-      });
-    }
-
     const response = await groq.chat.completions.create({
-      model: "openai/gpt-oss-20b",
+      model: CHAT_MODEL,
       messages: [
-        {
-          role: "system",
-          content: ACTION_SYSTEM_PROMPT
-        },
-        {
-          role: "user",
-          content: message
-        }
+        { role: "system", content: ACTION_SYSTEM_PROMPT },
+        { role: "user", content: message }
       ],
       temperature: 0
     });
 
-    const raw =
-      response.choices?.[0]?.message?.content?.trim() || "";
-
+    const raw = response.choices?.[0]?.message?.content?.trim() || "";
     console.log("Action brain said:", raw);
 
-    if (!raw.startsWith("{")) {
-      return res.json({
-        action: null
-      });
-    }
-
-    const cleaned = raw
-      .replace(/^```(?:json)?\s*/i, "")
-      .replace(/\s*```$/, "")
-      .trim();
-
-    const parsed = JSON.parse(cleaned);
-
-    const allowedActions = [
-      "whatsapp",
-      "call",
-      "open_app",
-      "navigate"
-    ];
-
-    if (!allowedActions.includes(parsed.action)) {
-      return res.json({
-        action: null
-      });
-    }
-
-    res.json({
-      action: {
-        type: parsed.action,
-        contact: typeof parsed.contact === "string" ? parsed.contact : "",
-        message: typeof parsed.message === "string" ? parsed.message : "",
-        app: typeof parsed.app === "string" ? parsed.app : "",
-        destination: typeof parsed.destination === "string" ? parsed.destination : ""
-      }
-    });
+    return parseActionResponse(raw);
   } catch (error) {
     console.error("Action error:", error);
-
-    res.json({
-      action: null
-    });
+    return null;
   }
-});
+}
 
-async function askVision(message, dataUrl) {
-  const models = [
-    "qwen/qwen3.8-27b",
-    "meta-llama/llama-4-scout-17b-16e-instruct"
+async function getChatReply(message) {
+  const nextHistory = [
+    chatHistory[0],
+    ...chatHistory.slice(1).slice(-19),
+    { role: "user", content: message }
   ];
 
+  const response = await groq.chat.completions.create({
+    model: CHAT_MODEL,
+    messages: nextHistory
+  });
+
+  const reply =
+    response.choices?.[0]?.message?.content || "I could not create a reply.";
+
+  chatHistory = [
+    ...nextHistory,
+    { role: "assistant", content: reply }
+  ];
+
+  if (chatHistory.length > 21) {
+    chatHistory = [chatHistory[0], ...chatHistory.slice(-20)];
+  }
+
+  return reply;
+}
+
+async function askVision(message, dataUrl) {
   let lastError = null;
 
-  for (const model of models) {
+  for (const model of VISION_MODELS) {
     try {
       const response = await groq.chat.completions.create({
-        model: model,
+        model,
         messages: [
           {
             role: "user",
             content: [
-              {
-                type: "text",
-                text: message
-              },
-              {
-                type: "image_url",
-                image_url: {
-                  url: dataUrl
-                }
-              }
+              { type: "text", text: message },
+              { type: "image_url", image_url: { url: dataUrl } }
             ]
           }
         ],
@@ -218,7 +165,6 @@ async function askVision(message, dataUrl) {
       });
 
       const reply = response.choices?.[0]?.message?.content;
-
       if (reply) {
         return reply;
       }
@@ -231,31 +177,95 @@ async function askVision(message, dataUrl) {
   throw lastError || new Error("No vision model available");
 }
 
+app.get("/", (req, res) => {
+  res.send("Vamshi backend is running");
+});
+
+app.post("/chat", async (req, res) => {
+  try {
+    const message = String(req.body?.message || "").trim();
+
+    if (!message) {
+      return res.status(400).json({ reply: "Please send a message." });
+    }
+
+    const reply = await getChatReply(message);
+    res.json({ reply });
+  } catch (error) {
+    console.error("Chat error:", error);
+    res.status(500).json({
+      reply: "Sorry, my brain is temporarily unavailable."
+    });
+  }
+});
+
+app.post("/action", async (req, res) => {
+  const message = String(req.body?.message || "").trim();
+
+  if (!message) {
+    return res.status(400).json({ action: null });
+  }
+
+  const action = await detectAction(message);
+  res.json({ action });
+});
+
+app.post("/assist", async (req, res) => {
+  try {
+    const message = String(req.body?.message || "").trim();
+
+    if (!message) {
+      return res.status(400).json({
+        action: null,
+        reply: "Please send a message."
+      });
+    }
+
+    const action = await detectAction(message);
+    if (action) {
+      return res.json({ action, reply: null });
+    }
+
+    const reply = await getChatReply(message);
+    res.json({ action: null, reply });
+  } catch (error) {
+    console.error("Assist error:", error);
+    res.status(500).json({
+      action: null,
+      reply: "Sorry, my brain is temporarily unavailable."
+    });
+  }
+});
+
 app.post("/vision", async (req, res) => {
   try {
     const message = String(
-      req.body.message || "Describe what you see in this image."
+      req.body?.message || "Describe what you see in this image."
     ).trim();
 
-    const image = req.body.image;
+    const image = req.body?.image;
 
-    if (!image || typeof image.data !== "string" || !image.data) {
+    // Accept image.data (new/web), image.image (older APK), or raw string
+    const rawImage =
+      typeof image === "string"
+        ? image
+        : typeof image?.data === "string" && image.data
+          ? image.data
+          : typeof image?.image === "string" && image.image
+            ? image.image
+            : "";
+
+    if (!rawImage) {
       return res.status(400).json({
         reply: "Please attach an image first."
       });
     }
 
-    const allowedMimeTypes = [
-      "image/jpeg",
-      "image/png",
-      "image/webp"
-    ];
-
-    const mimeType = allowedMimeTypes.includes(image.mimeType)
+    const mimeType = ALLOWED_MIME_TYPES.includes(image?.mimeType)
       ? image.mimeType
       : "image/jpeg";
 
-    let cleanBase64 = image.data;
+    let cleanBase64 = rawImage;
     const marker = "base64,";
     const markerIndex = cleanBase64.indexOf(marker);
 
@@ -269,17 +279,12 @@ app.post("/vision", async (req, res) => {
       });
     }
 
-    const scheme = "data";
-    const dataUrl = scheme + ":" + mimeType + ";" + marker + cleanBase64;
-
+    const dataUrl = `data:${mimeType};base64,${cleanBase64}`;
     const reply = await askVision(message, dataUrl);
 
-    res.json({
-      reply: reply
-    });
+    res.json({ reply });
   } catch (error) {
     console.error("Vision error:", error);
-
     res.status(500).json({
       reply: "Image understanding is temporarily unavailable."
     });
