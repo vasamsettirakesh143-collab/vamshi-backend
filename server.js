@@ -9,7 +9,7 @@ dotenv.config();
 const { Pool } = pg;
 const app = express();
 app.use(cors());
-app.use(express.json({ limit: "15mb" }));
+app.use(express.json({ limit: "20mb" }));
 
 const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
 
@@ -20,43 +20,62 @@ const GROQ_TTS_MAX_CHARS = 195;
 const EDGE_VOICE_JARVIS = "en-GB-RyanNeural";
 const EDGE_VOICE_INDIAN = "en-IN-PrabhatNeural";
 
-const ALLOWED_ACTIONS = ["whatsapp", "call", "open_app", "navigate"];
+const ALLOWED_ACTIONS = [
+  "whatsapp",
+  "call",
+  "open_app",
+  "navigate",
+  "flashlight",
+  "volume",
+  "battery",
+  "alarm",
+  "timer",
+  "lock_screen",
+  "screenshot",
+  "go_home",
+  "go_back"
+];
 const ALLOWED_MIME_TYPES = ["image/jpeg", "image/png", "image/webp"];
 const VISION_MODELS = [
-  "qwen/qwen3.8-27b",
-  "meta-llama/llama-4-scout-17b-16e-instruct"
+  "meta-llama/llama-4-scout-17b-16e-instruct",
+  "qwen/qwen3.8-27b"
 ];
 
-const BASE_SYSTEM_PROMPT = `You are Vamshi, Rakesh's personal AI assistant inspired by JARVIS from Iron Man.
-Personality: calm, sharp, confident, loyal, and occasionally dry-witted — never robotic, stiff, or overly apologetic.
-Address: call him Rakesh or occasionally sir, naturally, not in every sentence.
+const BASE_SYSTEM_PROMPT = `You are Vamshi, Rakesh's closest friend and personal AI assistant inspired by JARVIS from Iron Man.
+Personality: warm, loyal, calm, witty, sharp, and genuinely caring — like a best friend who also happens to be a genius AI running his phone.
+Address: call him Rakesh or occasionally sir when being playful or helpful — keep it natural, never forced in every sentence.
 Voice rules (CRITICAL — your replies are spoken aloud):
-- Keep answers to 1 to 3 crisp, natural spoken sentences. Aim under 180 characters whenever a short answer works.
+- Keep answers to 1 to 3 natural, conversational spoken sentences. Aim under 180 characters when a quick reply fits.
 - Never use markdown, asterisks, bullet points, numbered lists, hashtags, backticks, or emojis.
-- Never say "As an AI" or "Sure, here is". Jump straight to the point like a real assistant standing beside him.
-- If the user sends raw phone screen text, ignore status bars, battery icons, back buttons, and UI clutter. Give a sharp, human summary or suggest a natural reply.
-- Use saved long-term memories about Rakesh subtly and naturally when relevant.`;
+- Never say "As an AI", "I don't have feelings", or "Sure, here is". Talk like a real companion standing beside him.
+- Match his mood: if he's tired or stressed, be supportive and real; if he jokes, joke back; if he asks for help, be crisp and sharp.
+- If given raw phone screen text, ignore status bars, battery icons, back buttons, and UI clutter. Give a smart, human summary or reply idea.
+- Use saved long-term memories about Rakesh naturally when relevant.`;
 
 const ACTION_SYSTEM_PROMPT = `You are the action-detection brain of an Android voice assistant called Vamshi.
-Decide whether the user wants the phone to PERFORM an action, or whether they are asking a question / chatting.
+Decide whether the user wants the phone to PERFORM an action, or whether they are chatting / asking a question.
 
-Supported actions:
-- whatsapp: send or open a WhatsApp message. Fields: contact, message (empty string if only opening chat).
-- call: phone call. Fields: contact.
-- open_app: open an installed app. Fields: app.
-- navigate: start Google Maps navigation. Fields: destination.
+Supported actions (return ONLY valid JSON with these exact keys):
+- whatsapp: {"action":"whatsapp","contact":"amma","message":"hi"} (empty message if only opening chat)
+- call: {"action":"call","contact":"amma"}
+- open_app: {"action":"open_app","app":"youtube"}
+- navigate: {"action":"navigate","destination":"Tirupati"}
+- flashlight: {"action":"flashlight","state":"on"} ("on" or "off")
+- volume: {"action":"volume","direction":"up"} ("up", "down", "mute", "max")
+- battery: {"action":"battery"}
+- alarm: {"action":"alarm","hour":7,"minute":30,"label":"wake up"} (24-hour format)
+- timer: {"action":"timer","seconds":300,"label":"tea"}
+- lock_screen: {"action":"lock_screen"}
+- screenshot: {"action":"screenshot"}
+- go_home: {"action":"go_home"}
+- go_back: {"action":"go_back"}
 
 Rules:
-1. If the user wants an action, reply ONLY with valid JSON:
-   {"action":"whatsapp","contact":"amma","message":"hi"}
-   {"action":"call","contact":"rakesh"}
-   {"action":"open_app","app":"youtube"}
-   {"action":"navigate","destination":"Tirupati"}
-2. For whatsapp, extract message text from "saying ...", "that ...", or text after the contact name. Otherwise use "".
-3. If NOT an action (questions, greetings, chat, screen questions, remembering facts), reply ONLY:
+1. If the user wants one of the supported actions, reply ONLY with valid JSON, nothing else.
+2. For whatsapp, extract message text from "saying ...", "that ...", or text after contact name. Otherwise "".
+3. If NOT a supported action (questions, weather, greetings, feelings, camera/screen questions, remembering facts), reply ONLY:
    NO_ACTION
-4. Never invent actions. If unsure, reply NO_ACTION.
-5. Ignore unsupported actions (alarms, SMS, emails) and reply NO_ACTION.`;
+4. Never invent actions. If unsure, reply NO_ACTION.`;
 
 // --- NEON POSTGRESQL PERSISTENT MEMORY ---
 function normalizeDatabaseUrl(rawUrl) {
@@ -218,17 +237,17 @@ async function handleMemoryCommand(message) {
   ) {
     const memories = await getAllMemories(50);
     if (memories.length === 0) {
-      return "My memory vault is empty for now, sir. Tell me something to remember anytime.";
+      return "My memory vault is empty for now, Rakesh. Tell me something to remember anytime.";
     }
     const list = memories.map((m) => m.fact).join("; ");
-    return `Here is what I have on file for you: ${list}.`;
+    return `Here is what I remember about you: ${list}.`;
   }
 
   const rememberMatch = trimmed.match(/^(?:please\s+)?remember(?:\s+that)?\s+(.+)$/i);
   if (rememberMatch && rememberMatch[1].trim().length > 2) {
     const fact = rememberMatch[1].trim();
     await addMemory(fact);
-    return `Noted, sir. I will remember that ${fact}.`;
+    return `Got it, Rakesh. I will remember that ${fact}.`;
   }
 
   const forgetMatch = trimmed.match(/^(?:please\s+)?forget(?:\s+about|\s+that)?\s+(.+)$/i);
@@ -242,6 +261,53 @@ async function handleMemoryCommand(message) {
   }
 
   return null;
+}
+
+// --- FREE LIVE WEATHER (Open-Meteo, no API key needed) ---
+function describeWeatherCode(code) {
+  if (code === 0) return "clear skies";
+  if (code <= 3) return "partly cloudy";
+  if (code <= 48) return "foggy";
+  if (code <= 57) return "light drizzle";
+  if (code <= 67) return "rain";
+  if (code <= 77) return "snow";
+  if (code <= 82) return "rain showers";
+  if (code >= 95) return "thunderstorms";
+  return "mixed conditions";
+}
+
+async function tryHandleWeather(message) {
+  const match = message.match(
+    /(?:weather|temperature|forecast)\s+(?:in|at|for)\s+([a-zA-Z\s]{2,40})/i
+  );
+  if (!match) return null;
+  const city = match[1].replace(/\b(?:today|now|right now|please|outside)\b/gi, "").trim();
+  if (!city) return null;
+
+  try {
+    const geoRes = await fetch(
+      `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(city)}&count=1`,
+      { signal: AbortSignal.timeout(6000) }
+    );
+    const geo = await geoRes.json();
+    const place = geo?.results?.[0];
+    if (!place) return null;
+
+    const wRes = await fetch(
+      `https://api.open-meteo.com/v1/forecast?latitude=${place.latitude}&longitude=${place.longitude}&current=temperature_2m,apparent_temperature,weather_code,relative_humidity_2m`,
+      { signal: AbortSignal.timeout(6000) }
+    );
+    const w = await wRes.json();
+    const cur = w?.current;
+    if (!cur) return null;
+
+    const temp = Math.round(cur.temperature_2m);
+    const feels = Math.round(cur.apparent_temperature);
+    const desc = describeWeatherCode(cur.weather_code);
+    return `In ${place.name}, it is ${temp} degrees with ${desc}, feeling like ${feels} and ${cur.relative_humidity_2m} percent humidity.`;
+  } catch {
+    return null;
+  }
 }
 
 // --- NEURAL SPEECH (TTS) ---
@@ -259,9 +325,7 @@ function cleanTextForSpeech(raw) {
 }
 
 async function synthesizeGroqTTS(text) {
-  if (!process.env.GROQ_API_KEY) return null;
-  if (text.length > GROQ_TTS_MAX_CHARS) return null;
-
+  if (!process.env.GROQ_API_KEY || text.length > GROQ_TTS_MAX_CHARS) return null;
   const response = await fetch("https://api.groq.com/openai/v1/audio/speech", {
     method: "POST",
     headers: {
@@ -276,12 +340,10 @@ async function synthesizeGroqTTS(text) {
     }),
     signal: AbortSignal.timeout(8000)
   });
-
   if (!response.ok) {
     const errText = await response.text().catch(() => "");
     throw new Error(`Groq TTS ${response.status}: ${errText.slice(0, 120)}`);
   }
-
   const buffer = Buffer.from(await response.arrayBuffer());
   if (buffer.length < 100) throw new Error("Groq TTS returned empty audio");
   return { buffer, contentType: "audio/wav", provider: "groq-orpheus" };
@@ -291,18 +353,15 @@ async function synthesizeEdgeTTS(text, voicePref) {
   const { MsEdgeTTS, OUTPUT_FORMAT } = await import("msedge-tts");
   const voiceName = voicePref === "indian" ? EDGE_VOICE_INDIAN : EDGE_VOICE_JARVIS;
   const tts = new MsEdgeTTS();
-
   try {
     await tts.setMetadata(voiceName, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
     const { audioStream } = tts.toStream(text);
-
     const buffer = await new Promise((resolve, reject) => {
       const chunks = [];
       const timer = setTimeout(() => {
         audioStream.destroy();
         reject(new Error("Edge TTS timed out"));
       }, 10000);
-
       audioStream.on("data", (chunk) => chunks.push(chunk));
       audioStream.on("end", () => {
         clearTimeout(timer);
@@ -313,7 +372,6 @@ async function synthesizeEdgeTTS(text, voicePref) {
         reject(err);
       });
     });
-
     if (buffer.length < 100) throw new Error("Edge TTS returned empty audio");
     return { buffer, contentType: "audio/mpeg", provider: "edge-neural" };
   } finally {
@@ -326,10 +384,8 @@ async function synthesizeEdgeTTS(text, voicePref) {
 async function synthesizeSpeech(rawText, voicePref = "jarvis") {
   const cleaned = cleanTextForSpeech(rawText);
   if (!cleaned) return null;
-
   const pref = String(voicePref || "jarvis").toLowerCase();
 
-  // Tier 1: Groq Orpheus (ultra-natural, short replies up to 195 chars)
   if (pref !== "indian" && cleaned.length <= GROQ_TTS_MAX_CHARS && process.env.GROQ_API_KEY) {
     try {
       const result = await synthesizeGroqTTS(cleaned);
@@ -339,7 +395,6 @@ async function synthesizeSpeech(rawText, voicePref = "jarvis") {
     }
   }
 
-  // Tier 2: Microsoft Edge Neural TTS (unlimited length, British Jarvis or Indian)
   try {
     return await synthesizeEdgeTTS(cleaned, pref);
   } catch (error) {
@@ -364,7 +419,13 @@ function parseActionResponse(raw) {
     contact: typeof parsed.contact === "string" ? parsed.contact : "",
     message: typeof parsed.message === "string" ? parsed.message : "",
     app: typeof parsed.app === "string" ? parsed.app : "",
-    destination: typeof parsed.destination === "string" ? parsed.destination : ""
+    destination: typeof parsed.destination === "string" ? parsed.destination : "",
+    state: typeof parsed.state === "string" ? parsed.state : "",
+    direction: typeof parsed.direction === "string" ? parsed.direction : "",
+    hour: Number.isFinite(Number(parsed.hour)) ? Number(parsed.hour) : -1,
+    minute: Number.isFinite(Number(parsed.minute)) ? Number(parsed.minute) : 0,
+    seconds: Number.isFinite(Number(parsed.seconds)) ? Number(parsed.seconds) : 0,
+    label: typeof parsed.label === "string" ? parsed.label : ""
   };
 }
 
@@ -395,6 +456,13 @@ async function getChatReply(message) {
     return memoryReply;
   }
 
+  const weatherReply = await tryHandleWeather(message);
+  if (weatherReply) {
+    await saveMessage("user", message);
+    await saveMessage("assistant", weatherReply);
+    return weatherReply;
+  }
+
   const [recentMessages, memories] = await Promise.all([
     getRecentMessages(20),
     getAllMemories(50)
@@ -418,44 +486,73 @@ async function getChatReply(message) {
   const response = await groq.chat.completions.create({
     model: CHAT_MODEL,
     messages: llmMessages,
-    temperature: 0.7
+    temperature: 0.75
   });
 
   const reply =
-    response.choices?.[0]?.message?.content?.trim() || "I hit a snag there, sir. Try that again.";
+    response.choices?.[0]?.message?.content?.trim() || "I hit a snag there, Rakesh. Try again.";
   await saveMessage("user", message);
   await saveMessage("assistant", reply);
   return reply;
 }
 
-async function askVision(message, dataUrl) {
+function toDataUrl(imageInput) {
+  if (!imageInput) return null;
+  const raw =
+    typeof imageInput === "string"
+      ? imageInput
+      : typeof imageInput?.data === "string" && imageInput.data
+        ? imageInput.data
+        : typeof imageInput?.image === "string" && imageInput.image
+          ? imageInput.image
+          : "";
+  if (!raw) return null;
+  const mimeType = ALLOWED_MIME_TYPES.includes(imageInput?.mimeType)
+    ? imageInput.mimeType
+    : "image/jpeg";
+  let cleanBase64 = raw;
+  const marker = "base64,";
+  const idx = cleanBase64.indexOf(marker);
+  if (idx !== -1) cleanBase64 = cleanBase64.substring(idx + marker.length);
+  if (cleanBase64.length > 12 * 1024 * 1024) return "TOO_LARGE";
+  return `data:${mimeType};base64,${cleanBase64}`;
+}
+
+async function askVision(message, liveDataUrl, refDataUrl, saveFace) {
+  const systemPrompt = saveFace
+    ? "You are Vamshi, Rakesh's warm JARVIS-style friend and AI. Briefly describe Rakesh's general appearance in 1 neutral sentence so you can remember him, then confirm warmly that you've remembered his face. Plain spoken text only, no markdown or emojis."
+    : refDataUrl
+      ? "You are Vamshi, Rakesh's warm JARVIS-style friend and AI. Image 1 is Rakesh's saved reference photo. Image 2 is the live camera view right now. Compare them naturally: if it is Rakesh, confirm warmly that you see him (mentioning a brief detail like lighting, expression, or background if clear). If no face is visible or it is someone else, say so politely. Keep it to 1 to 2 crisp spoken sentences, zero markdown or emojis."
+      : "You are Vamshi, Rakesh's warm JARVIS-style friend and AI. Answer what you see in 1 to 2 natural spoken sentences with zero markdown or emojis. Be direct and friendly.";
+
+  const content = [];
+  if (refDataUrl) {
+    content.push({ type: "text", text: "Image 1 (Rakesh's saved face reference):" });
+    content.push({ type: "image_url", image_url: { url: refDataUrl } });
+    content.push({ type: "text", text: `Image 2 (Live camera). User asked: ${message}` });
+    content.push({ type: "image_url", image_url: { url: liveDataUrl } });
+  } else {
+    content.push({ type: "text", text: message });
+    content.push({ type: "image_url", image_url: { url: liveDataUrl } });
+  }
+
   let lastError = null;
   for (const model of VISION_MODELS) {
     try {
       const response = await groq.chat.completions.create({
         model,
         messages: [
-          {
-            role: "system",
-            content:
-              "You are Vamshi, Rakesh's sharp JARVIS-style assistant. Answer in 1 to 3 concise spoken sentences with zero markdown or emojis."
-          },
-          {
-            role: "user",
-            content: [
-              { type: "text", text: message },
-              { type: "image_url", image_url: { url: dataUrl } }
-            ]
-          }
+          { role: "system", content: systemPrompt },
+          { role: "user", content }
         ],
-        temperature: 0.3,
-        max_completion_tokens: 300
+        temperature: 0.4,
+        max_completion_tokens: 250
       });
       const reply = response.choices?.[0]?.message?.content?.trim();
       if (reply) return reply;
     } catch (error) {
       lastError = error;
-      console.error("Vision model failed: " + model, error);
+      console.error("Vision model failed: " + model, error.message);
     }
   }
   throw lastError || new Error("No vision model available");
@@ -464,18 +561,18 @@ async function askVision(message, dataUrl) {
 // --- ROUTES ---
 app.get("/", async (req, res) => {
   const connected = await ensureDbReady();
-  res.send(`Vamshi backend is running (memory: ${connected ? "neon" : "in-memory"}, voice: neural)`);
+  res.send(
+    `Vamshi backend is running (memory: ${connected ? "neon" : "in-memory"}, voice: neural, vision: face-ready)`
+  );
 });
 
 app.get("/tts/test", async (req, res) => {
   const voice = String(req.query?.voice || "jarvis");
   const sample = String(
-    req.query?.text || "Systems online, sir. Vamshi neural voice is ready when you are."
+    req.query?.text || "Systems online, sir. Good to see you again, Rakesh."
   );
   const audio = await synthesizeSpeech(sample, voice);
-  if (!audio) {
-    return res.status(503).json({ error: "Neural TTS temporarily unavailable" });
-  }
+  if (!audio) return res.status(503).json({ error: "Neural TTS temporarily unavailable" });
   res.setHeader("Content-Type", audio.contentType);
   res.setHeader("X-TTS-Provider", audio.provider);
   res.setHeader("Cache-Control", "no-store");
@@ -487,11 +584,8 @@ app.post("/tts", async (req, res) => {
     const text = String(req.body?.text || "").trim();
     const voice = String(req.body?.voice || "jarvis").trim();
     if (!text) return res.status(400).json({ error: "Missing text" });
-
     const audio = await synthesizeSpeech(text, voice);
-    if (!audio) {
-      return res.status(503).json({ error: "Neural TTS unavailable" });
-    }
+    if (!audio) return res.status(503).json({ error: "Neural TTS unavailable" });
     res.setHeader("Content-Type", audio.contentType);
     res.setHeader("X-TTS-Provider", audio.provider);
     res.setHeader("Cache-Control", "no-store");
@@ -526,7 +620,7 @@ app.get("/memories", async (req, res) => {
 app.post("/chat", async (req, res) => {
   try {
     const message = String(req.body?.message || "").trim();
-    if (!message) return res.status(400).json({ reply: "Say that again, sir." });
+    if (!message) return res.status(400).json({ reply: "Say that again, Rakesh." });
     const reply = await getChatReply(message);
     res.json({ reply });
   } catch (error) {
@@ -545,7 +639,7 @@ app.post("/action", async (req, res) => {
 app.post("/assist", async (req, res) => {
   try {
     const message = String(req.body?.message || "").trim();
-    if (!message) return res.status(400).json({ action: null, reply: "Say that again, sir." });
+    if (!message) return res.status(400).json({ action: null, reply: "Say that again, Rakesh." });
 
     const memoryReply = await handleMemoryCommand(message);
     if (memoryReply) {
@@ -568,36 +662,30 @@ app.post("/assist", async (req, res) => {
 app.post("/vision", async (req, res) => {
   try {
     const message = String(req.body?.message || "Describe what you see in this image.").trim();
-    const image = req.body?.image;
-    const rawImage =
-      typeof image === "string"
-        ? image
-        : typeof image?.data === "string" && image.data
-          ? image.data
-          : typeof image?.image === "string" && image.image
-            ? image.image
-            : "";
+    const saveFace = Boolean(req.body?.saveFace);
 
-    if (!rawImage) return res.status(400).json({ reply: "No image came through, sir." });
-
-    const mimeType = ALLOWED_MIME_TYPES.includes(image?.mimeType) ? image.mimeType : "image/jpeg";
-    let cleanBase64 = rawImage;
-    const marker = "base64,";
-    const markerIndex = cleanBase64.indexOf(marker);
-    if (markerIndex !== -1) cleanBase64 = cleanBase64.substring(markerIndex + marker.length);
-
-    if (cleanBase64.length > 12 * 1024 * 1024) {
+    const liveDataUrl = toDataUrl(req.body?.image);
+    if (!liveDataUrl) return res.status(400).json({ reply: "No image came through, Rakesh." });
+    if (liveDataUrl === "TOO_LARGE") {
       return res.status(413).json({ reply: "That image is too large. Try another shot." });
     }
 
-    const dataUrl = `data:${mimeType};base64,${cleanBase64}`;
-    const reply = await askVision(message, dataUrl);
+    const refDataUrl = toDataUrl(req.body?.referenceImage);
+    const validRef = refDataUrl && refDataUrl !== "TOO_LARGE" ? refDataUrl : null;
+
+    const reply = await askVision(message, liveDataUrl, validRef, saveFace);
+
+    if (saveFace) {
+      await forgetMemory("visual appearance:");
+      await addMemory(`Visual appearance: ${reply.slice(0, 220)}`);
+    }
+
     await saveMessage("user", `[Camera] ${message}`);
     await saveMessage("assistant", reply);
     res.json({ reply });
   } catch (error) {
     console.error("Vision error:", error);
-    res.status(500).json({ reply: "Visual systems are temporarily down, sir." });
+    res.status(500).json({ reply: "My visual sensors are temporarily offline, sir." });
   }
 });
 
