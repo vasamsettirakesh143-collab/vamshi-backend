@@ -73,7 +73,7 @@ Supported actions (return ONLY valid JSON with these exact keys):
 Rules:
 1. If the user wants one of the supported actions, reply ONLY with valid JSON, nothing else.
 2. For whatsapp, extract message text from "saying ...", "that ...", or text after contact name. Otherwise "".
-3. If NOT a supported action (questions, weather, greetings, feelings, camera/screen questions, remembering facts), reply ONLY:
+3. If NOT a supported action (questions, weather, web search, news, sports scores, prices, greetings, feelings, camera/screen questions, remembering facts), reply ONLY:
    NO_ACTION
 4. Never invent actions. If unsure, reply NO_ACTION.`;
 
@@ -448,6 +448,175 @@ async function detectAction(message) {
   }
 }
 
+// --- FREE LIVE WEB SEARCH (Google News RSS + Bing News RSS + Wikipedia + CoinGecko + FX) ---
+function decodeXmlText(raw) {
+  return String(raw || "")
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCharCode(Number(dec)))
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function shouldSearchWeb(message) {
+  const lower = String(message || "").trim().toLowerCase();
+  if (!lower || lower.length < 4) return false;
+  if (lower.includes("who am i") || lower.includes("about me")) return false;
+  return /\b(search|google|look up|find online|news|headline|headlines|latest|today|yesterday|right now|current|currently|score|match|won|winner|champion|price|rate|bitcoin|btc|ethereum|eth|crypto|gold|silver|stock|share|dollar|usd|eur|inr|rupee|exchange|who is|who won|what happened|trending|release date|box office|2025|2026|2027)\b/i.test(
+    lower
+  );
+}
+
+function cleanWebQuery(message) {
+  return String(message || "")
+    .replace(/^(?:hey\s+vamshi|vamshi|jarvis)[,\s]*/i, "")
+    .replace(/^(?:please\s+)?(?:search(?:\s+the\s+web)?(?:\s+for)?|google|look\s+up|find\s+online|tell\s+me(?:\s+about)?|what\s+is\s+the)\s+/i, "")
+    .replace(/[?!.]+$/g, "")
+    .trim();
+}
+
+async function fetchGoogleNews(query, isGeneralNews) {
+  try {
+    const url = isGeneralNews
+      ? "https://news.google.com/rss?hl=en-IN&gl=IN&ceid=IN:en"
+      : `https://news.google.com/rss/search?q=${encodeURIComponent(query)}&hl=en-IN&gl=IN&ceid=IN:en`;
+    const res = await fetch(url, { signal: AbortSignal.timeout(4500) });
+    if (!res.ok) return [];
+    const xml = await res.text();
+    const items = [];
+    for (const m of xml.matchAll(/<item>([\s\S]*?)<\/item>/g)) {
+      const block = m[1];
+      const titleMatch = block.match(/<title>([\s\S]*?)<\/title>/);
+      const dateMatch = block.match(/<pubDate>([\s\S]*?)<\/pubDate>/);
+      const title = decodeXmlText(titleMatch?.[1]);
+      const pubDate = decodeXmlText(dateMatch?.[1]);
+      if (title) items.push(pubDate ? `${title} (${pubDate})` : title);
+      if (items.length >= 5) break;
+    }
+    return items;
+  } catch {
+    return [];
+  }
+}
+
+async function fetchBingNews(query) {
+  try {
+    const res = await fetch(
+      `https://www.bing.com/news/search?q=${encodeURIComponent(query)}&format=rss`,
+      { signal: AbortSignal.timeout(4500) }
+    );
+    if (!res.ok) return [];
+    const xml = await res.text();
+    const items = [];
+    for (const m of xml.matchAll(/<item>([\s\S]*?)<\/item>/g)) {
+      const block = m[1];
+      const title = decodeXmlText(block.match(/<title>([\s\S]*?)<\/title>/)?.[1]);
+      const desc = decodeXmlText(block.match(/<description>([\s\S]*?)<\/description>/)?.[1]);
+      if (title) items.push(desc ? `${title} — ${desc.slice(0, 180)}` : title);
+      if (items.length >= 4) break;
+    }
+    return items;
+  } catch {
+    return [];
+  }
+}
+
+async function fetchWikipediaSummary(query) {
+  try {
+    const searchRes = await fetch(
+      `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(query)}&utf8=&format=json&srlimit=1`,
+      { headers: { "User-Agent": "VamshiAI/1.0" }, signal: AbortSignal.timeout(4000) }
+    );
+    if (!searchRes.ok) return null;
+    const searchJson = await searchRes.json();
+    const topTitle = searchJson?.query?.search?.[0]?.title;
+    if (!topTitle) return null;
+
+    const sumRes = await fetch(
+      `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(topTitle.replace(/ /g, "_"))}`,
+      { headers: { "User-Agent": "VamshiAI/1.0" }, signal: AbortSignal.timeout(4000) }
+    );
+    if (!sumRes.ok) return null;
+    const sumJson = await sumRes.json();
+    if (!sumJson?.extract) return null;
+    return `${topTitle}: ${sumJson.extract.slice(0, 500)}`;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchLiveMarketRates(lowerMsg) {
+  const lines = [];
+  const wantsCrypto = /\b(bitcoin|btc|ethereum|eth|solana|sol|crypto)\b/i.test(lowerMsg);
+  const wantsFx = /\b(dollar|usd|eur|euro|pound|gbp|inr|rupee|exchange|currency)\b/i.test(lowerMsg);
+
+  const tasks = [];
+  if (wantsCrypto) {
+    tasks.push(
+      fetch(
+        "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,ethereum,solana&vs_currencies=usd,inr",
+        { signal: AbortSignal.timeout(4000) }
+      )
+        .then((r) => (r.ok ? r.json() : null))
+        .then((j) => {
+          if (!j) return;
+          if (j.bitcoin) lines.push(`Bitcoin (BTC): $${j.bitcoin.usd} USD / ₹${j.bitcoin.inr} INR`);
+          if (j.ethereum) lines.push(`Ethereum (ETH): $${j.ethereum.usd} USD / ₹${j.ethereum.inr} INR`);
+          if (j.solana) lines.push(`Solana (SOL): $${j.solana.usd} USD / ₹${j.solana.inr} INR`);
+        })
+        .catch(() => {})
+    );
+  }
+  if (wantsFx) {
+    tasks.push(
+      fetch("https://open.er-api.com/v6/latest/USD", { signal: AbortSignal.timeout(4000) })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((j) => {
+          const rates = j?.rates;
+          if (!rates) return;
+          if (rates.INR) lines.push(`1 USD = ${rates.INR.toFixed(2)} INR`);
+          if (rates.EUR && rates.INR) lines.push(`1 EUR = ${(rates.INR / rates.EUR).toFixed(2)} INR`);
+          if (rates.GBP && rates.INR) lines.push(`1 GBP = ${(rates.INR / rates.GBP).toFixed(2)} INR`);
+        })
+        .catch(() => {})
+    );
+  }
+  if (tasks.length > 0) await Promise.all(tasks);
+  return lines;
+}
+
+async function fetchLiveWebContext(message) {
+  if (!shouldSearchWeb(message)) return "";
+  const query = cleanWebQuery(message);
+  if (!query) return "";
+
+  const lower = message.toLowerCase();
+  const isGeneralNews = /^(?:latest|today'?s?|top|breaking|current)?\s*(?:news|headlines?)(?:\s+(?:today|now|india))?$/i.test(query);
+
+  const [gNews, bNews, wiki, market] = await Promise.all([
+    fetchGoogleNews(query, isGeneralNews),
+    fetchBingNews(isGeneralNews ? "top news India today" : query),
+    isGeneralNews ? Promise.resolve(null) : fetchWikipediaSummary(query),
+    fetchLiveMarketRates(lower)
+  ]);
+
+  const sections = [];
+  if (market.length > 0) sections.push("Live market rates:\n- " + market.join("\n- "));
+  if (bNews.length > 0) sections.push("Live news & snippets:\n- " + bNews.join("\n- "));
+  if (gNews.length > 0) sections.push("Recent headlines:\n- " + gNews.join("\n- "));
+  if (wiki) sections.push("Wikipedia reference:\n" + wiki);
+
+  if (sections.length === 0) return "";
+  const nowIst = new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata", dateStyle: "full", timeStyle: "short" });
+  return `Current date/time in India (IST): ${nowIst}\n\n` + sections.join("\n\n");
+}
+
 async function getChatReply(message) {
   const memoryReply = await handleMemoryCommand(message);
   if (memoryReply) {
@@ -463,15 +632,19 @@ async function getChatReply(message) {
     return weatherReply;
   }
 
-  const [recentMessages, memories] = await Promise.all([
+  const [recentMessages, memories, liveWebContext] = await Promise.all([
     getRecentMessages(20),
-    getAllMemories(50)
+    getAllMemories(50),
+    fetchLiveWebContext(message)
   ]);
 
   let systemContent = BASE_SYSTEM_PROMPT;
   if (memories.length > 0) {
     const factsText = memories.map((m) => `- ${m.fact}`).join("\n");
     systemContent += `\n\nSaved long-term memories about Rakesh:\n${factsText}`;
+  }
+  if (liveWebContext) {
+    systemContent += `\n\nLive web search results (use these real-time facts to answer accurately in 1 to 3 crisp spoken sentences, never invent numbers or scores not in the results):\n${liveWebContext}`;
   }
 
   const llmMessages = [
@@ -486,7 +659,7 @@ async function getChatReply(message) {
   const response = await groq.chat.completions.create({
     model: CHAT_MODEL,
     messages: llmMessages,
-    temperature: 0.75
+    temperature: liveWebContext ? 0.3 : 0.75
   });
 
   const reply =
