@@ -13,7 +13,12 @@ app.use(express.json({ limit: "20mb" }));
 
 const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
 
-const CHAT_MODEL = "openai/gpt-oss-20b";
+const BRAIN_MODELS = [
+  "llama-3.3-70b-versatile",
+  "meta-llama/llama-4-scout-17b-16e-instruct",
+  "llama-3.1-8b-instant",
+  "openai/gpt-oss-20b"
+];
 const GROQ_TTS_MODEL = "canopylabs/orpheus-v1-english";
 const GROQ_TTS_VOICE = "daniel";
 const GROQ_TTS_MAX_CHARS = 195;
@@ -522,15 +527,11 @@ function buildBrainPrompt({ allowActions, fullAgent, memories, phoneState }) {
   const phoneToolsBlock = !allowActions
     ? ""
     : fullAgent
-      ? `PHONE & SENSOR TOOLS (return ONLY ONE JSON object when the user's situation calls for it):
-- see_screen: {"action":"see_screen","question":"concise instruction for screen vision"}
-  Use whenever the user refers to what's on their phone screen, an app/chat/meme/post/article they're looking at, or asks to summarize/reply to something on screen — regardless of phrasing.
-- see_back_camera: {"action":"see_back_camera","question":"concise instruction for back camera"}
-  Use whenever the user asks about an object, paper, book, bottle, food, label, surroundings, or something in front of the rear camera.
-- see_front_camera: {"action":"see_front_camera","question":"concise instruction for front camera"}
-  Use whenever the user asks how they look, what they're wearing, who is next to them, or whether you recognize them.
-- save_face: {"action":"save_face","question":"save Rakesh's face"}
-  Use when the user asks you to remember, scan, or learn their face.
+      ? `PHONE & SENSOR ACTIONS (choose whenever the situation calls for phone control or vision):
+- see_screen: {"action":"see_screen","question":"concise instruction"} — user asks about what is on screen, an app/chat/message/post/article they are viewing, or wants help replying/summarizing screen content.
+- see_back_camera: {"action":"see_back_camera","question":"concise instruction"} — user asks about an object, bottle, label, expiry date, paper, book, food, or surroundings in front of the rear camera.
+- see_front_camera: {"action":"see_front_camera","question":"concise instruction"} — user asks how they look, what they are wearing, or whether you recognize them.
+- save_face: {"action":"save_face","question":"save Rakesh's face"} — user wants you to scan, learn, or remember their face.
 - forget_face: {"action":"forget_face"}
 - stop_screen_share: {"action":"stop_screen_share"}
 - youtube_search: {"action":"youtube_search","query":"search text"}
@@ -538,16 +539,16 @@ function buildBrainPrompt({ allowActions, fullAgent, memories, phoneState }) {
 - call: {"action":"call","contact":"name"}
 - open_app: {"action":"open_app","app":"app name"}
 - navigate: {"action":"navigate","destination":"place"}
-- flashlight: {"action":"flashlight","state":"on"} ("on" or "off" — also infer from situations like "it's dark here")
+- flashlight: {"action":"flashlight","state":"on"} ("on" or "off" — also infer from situations like "it's pitch dark here")
 - volume: {"action":"volume","direction":"up"} ("up", "down", "mute", "unmute", "max")
 - battery: {"action":"battery"}
-- alarm: {"action":"alarm","hour":7,"minute":30,"label":"wake up"} (24-hour format)
+- alarm: {"action":"alarm","hour":7,"minute":30,"label":"wake up"} (24h)
 - timer: {"action":"timer","seconds":300,"label":"tea"}
 - lock_screen: {"action":"lock_screen"}
 - screenshot: {"action":"screenshot"}
 - go_home: {"action":"go_home"}
 - go_back: {"action":"go_back"}`
-      : `PHONE TOOLS (return ONLY ONE JSON object when the user wants a phone action):
+      : `PHONE ACTIONS:
 - whatsapp: {"action":"whatsapp","contact":"name","message":"optional text"}
 - call: {"action":"call","contact":"name"}
 - open_app: {"action":"open_app","app":"app name"}
@@ -555,33 +556,38 @@ function buildBrainPrompt({ allowActions, fullAgent, memories, phoneState }) {
 - flashlight: {"action":"flashlight","state":"on"} ("on" or "off")
 - volume: {"action":"volume","direction":"up"} ("up", "down", "mute", "unmute", "max")
 - battery: {"action":"battery"}
-- alarm: {"action":"alarm","hour":7,"minute":30,"label":"wake up"} (24-hour format)
+- alarm: {"action":"alarm","hour":7,"minute":30,"label":"wake up"} (24h)
 - timer: {"action":"timer","seconds":300,"label":"tea"}
 - lock_screen: {"action":"lock_screen"}
 - screenshot: {"action":"screenshot"}
 - go_home: {"action":"go_home"}
 - go_back: {"action":"go_back"}`;
 
-  const serverToolsBlock = `BACKEND KNOWLEDGE TOOLS (return ONLY ONE JSON object when you need live external info or to update memory):
-- web_search: {"use_tool":"web_search","query":"concise search query"}
-  Use for ANY question about current events, latest news, live sports scores, winners, prices, crypto/currency rates, recent releases, or anything recent you aren't 100% sure of.
-- weather: {"use_tool":"weather","city":"city name"}
-  Use for weather, temperature, rain, or umbrella/outfit questions for a city.
-- save_memory: {"use_tool":"save_memory","fact":"concise fact about Rakesh"}
-  Use when Rakesh shares personal facts, numbers, preferences, or birthdays he wants remembered — even without saying "remember that".
-- forget_memory: {"use_tool":"forget_memory","keyword":"keyword to delete"}
-  Use when Rakesh wants to delete a saved personal fact.`;
+  const serverToolsBlock = `BACKEND TOOLS:
+- web_search: {"use_tool":"web_search","query":"concise search query"} — current news, live sports scores, winners, prices, crypto/currency rates, recent releases, or anything recent you are unsure of.
+- weather: {"use_tool":"weather","city":"city name"} — weather, rain, temperature, or umbrella questions (leave city "" if unknown).
+- save_memory: {"use_tool":"save_memory","fact":"concise fact about Rakesh"} — when Rakesh shares a personal fact, number, preference, or birthday to remember.
+- forget_memory: {"use_tool":"forget_memory","keyword":"keyword"} — when Rakesh wants to erase a saved memory.`;
 
-  let prompt = `${BASE_SYSTEM_PROMPT}
-
+  let prompt = `You are Vamshi, Rakesh's warm, witty, loyal JARVIS-style friend and AI brain running his Android phone.
 Current date/time in India (IST): ${nowIst}
-${phoneState ? `Live phone state: ${phoneState}` : ""}
+${phoneState ? `Live phone state: ${phoneState}\n` : ""}
+STRICT OUTPUT FORMAT:
+Always return EXACTLY ONE valid JSON object (no markdown, no extra text outside JSON).
+Choose ONE of these 3 JSON shapes based on Rakesh's situation (never require exact trigger words; use recent history for pronouns like "it" or "him"):
+1) Phone/sensor action: {"action":"...","...":"..."}
+2) Backend tool: {"use_tool":"...","...":"..."}
+3) Direct reply (chat, advice, jokes, general knowledge, time/date, saved facts): {"reply":"1 to 3 warm, natural spoken sentences with NO markdown or emojis"}
 
-HOW TO RESPOND:
-Understand the user's natural intent and situation (never require magic trigger phrases). Use recent conversation history to resolve pronouns like "him", "her", "it", or "turn it off".
-Output mode:
-1. If a tool is needed, reply ONLY with a single valid JSON object (no extra words, no markdown fences).
-2. If you can answer directly right now (chat, advice, general knowledge, time/date, saved personal facts), reply directly in 1 to 3 natural spoken sentences — NO JSON.
+EXAMPLES:
+- User: "turn on flashlight" -> {"action":"flashlight","state":"on"}
+- User: "it is pitch dark in here" -> {"action":"flashlight","state":"on"}
+- User: "help me reply to this message" -> {"action":"see_screen","question":"Read the message on screen and suggest a good reply"}
+- User: "is this bottle expired?" -> {"action":"see_back_camera","question":"Check the bottle label and expiry date"}
+- User: "how do I look right now?" -> {"action":"see_front_camera","question":"Describe how Rakesh looks right now"}
+- User: "what is the dollar to rupee rate today?" -> {"use_tool":"web_search","query":"dollar to rupee rate today"}
+- User: "should I carry an umbrella in Hyderabad?" -> {"use_tool":"weather","city":"Hyderabad"}
+- User: "tell me a one line joke" -> {"reply":"Why don't scientists trust atoms? Because they make up everything, Rakesh."}
 
 ${phoneToolsBlock ? phoneToolsBlock + "\n\n" : ""}${serverToolsBlock}`;
 
@@ -590,6 +596,45 @@ ${phoneToolsBlock ? phoneToolsBlock + "\n\n" : ""}${serverToolsBlock}`;
     prompt += `\n\nSaved long-term memories about Rakesh:\n${factsText}`;
   }
   return prompt;
+}
+
+async function callBrainWithFallback(messages, { temperature = 0.2, jsonMode = false, maxTokens = 320 } = {}) {
+  let lastError = null;
+  for (const model of BRAIN_MODELS) {
+    try {
+      const payload = {
+        model,
+        messages,
+        temperature,
+        max_completion_tokens: maxTokens
+      };
+      if (jsonMode) {
+        payload.response_format = { type: "json_object" };
+      }
+      const resp = await groq.chat.completions.create(payload);
+      const text = resp.choices?.[0]?.message?.content?.trim();
+      if (text) return text;
+    } catch (error) {
+      lastError = error;
+      console.warn(`Brain model ${model} failed (json=${jsonMode}):`, error?.message || error);
+      if (jsonMode) {
+        try {
+          const retryResp = await groq.chat.completions.create({
+            model,
+            messages,
+            temperature,
+            max_completion_tokens: maxTokens
+          });
+          const retryText = retryResp.choices?.[0]?.message?.content?.trim();
+          if (retryText) return retryText;
+        } catch (retryErr) {
+          lastError = retryErr;
+          console.warn(`Brain model ${model} retry failed:`, retryErr?.message || retryErr);
+        }
+      }
+    }
+  }
+  throw lastError || new Error("All brain models unavailable");
 }
 
 function extractFirstJsonObject(raw) {
@@ -642,6 +687,8 @@ function sanitizeSpokenText(raw) {
   const s = String(raw || "").trim();
   if (!s) return "I hit a snag there, Rakesh. Try again.";
   if (s.startsWith("{") && s.endsWith("}")) {
+    const inner = extractFirstJsonObject(s);
+    if (inner?.reply) return String(inner.reply).trim();
     return "I didn't quite catch that, Rakesh. Could you say it once more?";
   }
   return s;
@@ -688,6 +735,7 @@ async function executeServerTool(toolObj, originalMessage) {
       await addMemory(fact);
       return { directReply: null, contextBlock: `Memory saved: "${fact}". Confirm warmly in 1 natural sentence.` };
     }
+    return { directReply: "Tell me what you want me to remember, Rakesh.", contextBlock: "" };
   }
   if (toolName === "forget_memory") {
     const kw = String(toolObj.keyword || "").trim();
@@ -726,27 +774,25 @@ async function runAssistBrain(message, options = {}) {
   }
 
   const [recentMessages, memories] = await Promise.all([
-    getRecentMessages(14),
-    getAllMemories(50)
+    getRecentMessages(6),
+    getAllMemories(25)
   ]);
 
   const systemContent = buildBrainPrompt({ allowActions, fullAgent, memories, phoneState });
   const historyMsgs = recentMessages.map((m) => ({
     role: m.role === "assistant" ? "assistant" : "user",
-    content: m.content
+    content: String(m.content || "").slice(0, 180)
   }));
 
-  const firstResp = await groq.chat.completions.create({
-    model: CHAT_MODEL,
-    messages: [
+  const raw = await callBrainWithFallback(
+    [
       { role: "system", content: systemContent },
       ...historyMsgs,
       { role: "user", content: message }
     ],
-    temperature: 0.25
-  });
+    { temperature: 0.2, jsonMode: true, maxTokens: 320 }
+  );
 
-  const raw = firstResp.choices?.[0]?.message?.content?.trim() || "";
   const parsed = extractFirstJsonObject(raw);
 
   if (allowActions && parsed) {
@@ -755,6 +801,15 @@ async function runAssistBrain(message, options = {}) {
       await saveMessage("user", message);
       await saveMessage("assistant", `[Action: ${actionObj.type}]`);
       return { action: actionObj, reply: null };
+    }
+  }
+
+  if (allowActions && parsed && !parsed.action && !parsed.type && parsed.use_tool && allowedActions.includes(String(parsed.use_tool).trim())) {
+    const rescuedAction = normalizePhoneAction({ ...parsed, action: String(parsed.use_tool).trim() }, allowedActions);
+    if (rescuedAction) {
+      await saveMessage("user", message);
+      await saveMessage("assistant", `[Action: ${rescuedAction.type}]`);
+      return { action: rescuedAction, reply: null };
     }
   }
 
@@ -767,16 +822,15 @@ async function runAssistBrain(message, options = {}) {
     }
 
     if (toolResult.contextBlock) {
-      const followResp = await groq.chat.completions.create({
-        model: CHAT_MODEL,
-        messages: [
+      const followRaw = await callBrainWithFallback(
+        [
           { role: "system", content: `${BASE_SYSTEM_PROMPT}\n\n${toolResult.contextBlock}` },
-          ...historyMsgs.slice(-6),
+          ...historyMsgs.slice(-4),
           { role: "user", content: message }
         ],
-        temperature: 0.35
-      });
-      const finalReply = sanitizeSpokenText(followResp.choices?.[0]?.message?.content);
+        { temperature: 0.35, jsonMode: false, maxTokens: 260 }
+      );
+      const finalReply = sanitizeSpokenText(followRaw);
       await saveMessage("user", message);
       await saveMessage("assistant", finalReply);
       return { action: null, reply: finalReply };
@@ -934,10 +988,15 @@ app.post("/chat", async (req, res) => {
 });
 
 app.post("/action", async (req, res) => {
-  const message = String(req.body?.message || "").trim();
-  if (!message) return res.status(400).json({ action: null });
-  const action = await detectAction(message);
-  res.json({ action });
+  try {
+    const message = String(req.body?.message || "").trim();
+    if (!message) return res.status(400).json({ action: null });
+    const action = await detectAction(message);
+    res.json({ action });
+  } catch (error) {
+    console.error("Action error:", error);
+    res.status(500).json({ action: null });
+  }
 });
 
 app.post("/assist", async (req, res) => {
