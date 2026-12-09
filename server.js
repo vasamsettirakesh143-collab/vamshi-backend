@@ -20,7 +20,7 @@ const GROQ_TTS_MAX_CHARS = 195;
 const EDGE_VOICE_JARVIS = "en-GB-RyanNeural";
 const EDGE_VOICE_INDIAN = "en-IN-PrabhatNeural";
 
-const ALLOWED_ACTIONS = [
+const BASIC_ACTIONS = [
   "whatsapp",
   "call",
   "open_app",
@@ -35,6 +35,18 @@ const ALLOWED_ACTIONS = [
   "go_home",
   "go_back"
 ];
+
+const FULL_AGENT_ACTIONS = [
+  ...BASIC_ACTIONS,
+  "youtube_search",
+  "see_screen",
+  "see_back_camera",
+  "see_front_camera",
+  "save_face",
+  "forget_face",
+  "stop_screen_share"
+];
+
 const ALLOWED_MIME_TYPES = ["image/jpeg", "image/png", "image/webp"];
 const VISION_MODELS = [
   "meta-llama/llama-4-scout-17b-16e-instruct",
@@ -51,31 +63,6 @@ Voice rules (CRITICAL — your replies are spoken aloud):
 - Match his mood: if he's tired or stressed, be supportive and real; if he jokes, joke back; if he asks for help, be crisp and sharp.
 - If given raw phone screen text, ignore status bars, battery icons, back buttons, and UI clutter. Give a smart, human summary or reply idea.
 - Use saved long-term memories about Rakesh naturally when relevant.`;
-
-const ACTION_SYSTEM_PROMPT = `You are the action-detection brain of an Android voice assistant called Vamshi.
-Decide whether the user wants the phone to PERFORM an action, or whether they are chatting / asking a question.
-
-Supported actions (return ONLY valid JSON with these exact keys):
-- whatsapp: {"action":"whatsapp","contact":"amma","message":"hi"} (empty message if only opening chat)
-- call: {"action":"call","contact":"amma"}
-- open_app: {"action":"open_app","app":"youtube"}
-- navigate: {"action":"navigate","destination":"Tirupati"}
-- flashlight: {"action":"flashlight","state":"on"} ("on" or "off")
-- volume: {"action":"volume","direction":"up"} ("up", "down", "mute", "max")
-- battery: {"action":"battery"}
-- alarm: {"action":"alarm","hour":7,"minute":30,"label":"wake up"} (24-hour format)
-- timer: {"action":"timer","seconds":300,"label":"tea"}
-- lock_screen: {"action":"lock_screen"}
-- screenshot: {"action":"screenshot"}
-- go_home: {"action":"go_home"}
-- go_back: {"action":"go_back"}
-
-Rules:
-1. If the user wants one of the supported actions, reply ONLY with valid JSON, nothing else.
-2. For whatsapp, extract message text from "saying ...", "that ...", or text after contact name. Otherwise "".
-3. If NOT a supported action (questions, weather, web search, news, sports scores, prices, greetings, feelings, camera/screen questions, remembering facts), reply ONLY:
-   NO_ACTION
-4. Never invent actions. If unsure, reply NO_ACTION.`;
 
 // --- NEON POSTGRESQL PERSISTENT MEMORY ---
 function normalizeDatabaseUrl(rawUrl) {
@@ -276,12 +263,10 @@ function describeWeatherCode(code) {
   return "mixed conditions";
 }
 
-async function tryHandleWeather(message) {
-  const match = message.match(
-    /(?:weather|temperature|forecast)\s+(?:in|at|for)\s+([a-zA-Z\s]{2,40})/i
-  );
-  if (!match) return null;
-  const city = match[1].replace(/\b(?:today|now|right now|please|outside)\b/gi, "").trim();
+async function fetchWeatherForCity(cityInput) {
+  const city = String(cityInput || "")
+    .replace(/\b(?:today|now|right now|please|outside|weather|in|at|for)\b/gi, "")
+    .trim();
   if (!city) return null;
 
   try {
@@ -304,146 +289,8 @@ async function tryHandleWeather(message) {
     const temp = Math.round(cur.temperature_2m);
     const feels = Math.round(cur.apparent_temperature);
     const desc = describeWeatherCode(cur.weather_code);
-    return `In ${place.name}, it is ${temp} degrees with ${desc}, feeling like ${feels} and ${cur.relative_humidity_2m} percent humidity.`;
+    return `In ${place.name}, it is ${temp} degrees Celsius with ${desc}, feeling like ${feels} and ${cur.relative_humidity_2m} percent humidity.`;
   } catch {
-    return null;
-  }
-}
-
-// --- NEURAL SPEECH (TTS) ---
-function cleanTextForSpeech(raw) {
-  return String(raw || "")
-    .replace(/```[\s\S]*?```/g, " ")
-    .replace(/`([^`]+)`/g, "$1")
-    .replace(/https?:\/\/\S+/gi, "")
-    .replace(/[*_~#>|]/g, "")
-    .replace(/^\s*[-•]\s+/gm, "")
-    .replace(/\p{Extended_Pictographic}/gu, "")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 800);
-}
-
-async function synthesizeGroqTTS(text) {
-  if (!process.env.GROQ_API_KEY || text.length > GROQ_TTS_MAX_CHARS) return null;
-  const response = await fetch("https://api.groq.com/openai/v1/audio/speech", {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${process.env.GROQ_API_KEY}`,
-      "Content-Type": "application/json"
-    },
-    body: JSON.stringify({
-      model: GROQ_TTS_MODEL,
-      voice: GROQ_TTS_VOICE,
-      input: text,
-      response_format: "wav"
-    }),
-    signal: AbortSignal.timeout(8000)
-  });
-  if (!response.ok) {
-    const errText = await response.text().catch(() => "");
-    throw new Error(`Groq TTS ${response.status}: ${errText.slice(0, 120)}`);
-  }
-  const buffer = Buffer.from(await response.arrayBuffer());
-  if (buffer.length < 100) throw new Error("Groq TTS returned empty audio");
-  return { buffer, contentType: "audio/wav", provider: "groq-orpheus" };
-}
-
-async function synthesizeEdgeTTS(text, voicePref) {
-  const { MsEdgeTTS, OUTPUT_FORMAT } = await import("msedge-tts");
-  const voiceName = voicePref === "indian" ? EDGE_VOICE_INDIAN : EDGE_VOICE_JARVIS;
-  const tts = new MsEdgeTTS();
-  try {
-    await tts.setMetadata(voiceName, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
-    const { audioStream } = tts.toStream(text);
-    const buffer = await new Promise((resolve, reject) => {
-      const chunks = [];
-      const timer = setTimeout(() => {
-        audioStream.destroy();
-        reject(new Error("Edge TTS timed out"));
-      }, 10000);
-      audioStream.on("data", (chunk) => chunks.push(chunk));
-      audioStream.on("end", () => {
-        clearTimeout(timer);
-        resolve(Buffer.concat(chunks));
-      });
-      audioStream.on("error", (err) => {
-        clearTimeout(timer);
-        reject(err);
-      });
-    });
-    if (buffer.length < 100) throw new Error("Edge TTS returned empty audio");
-    return { buffer, contentType: "audio/mpeg", provider: "edge-neural" };
-  } finally {
-    try {
-      tts.close();
-    } catch {}
-  }
-}
-
-async function synthesizeSpeech(rawText, voicePref = "jarvis") {
-  const cleaned = cleanTextForSpeech(rawText);
-  if (!cleaned) return null;
-  const pref = String(voicePref || "jarvis").toLowerCase();
-
-  if (pref !== "indian" && cleaned.length <= GROQ_TTS_MAX_CHARS && process.env.GROQ_API_KEY) {
-    try {
-      const result = await synthesizeGroqTTS(cleaned);
-      if (result) return result;
-    } catch (error) {
-      console.warn("Groq TTS fallback -> Edge:", error.message);
-    }
-  }
-
-  try {
-    return await synthesizeEdgeTTS(cleaned, pref);
-  } catch (error) {
-    console.error("Edge TTS failed:", error.message);
-    return null;
-  }
-}
-
-// --- AI HELPERS ---
-function parseActionResponse(raw) {
-  if (!raw) return null;
-  const cleaned = raw
-    .trim()
-    .replace(/^```(?:json)?\s*/i, "")
-    .replace(/\s*```$/, "")
-    .trim();
-  if (!cleaned.startsWith("{")) return null;
-  const parsed = JSON.parse(cleaned);
-  if (!ALLOWED_ACTIONS.includes(parsed.action)) return null;
-  return {
-    type: parsed.action,
-    contact: typeof parsed.contact === "string" ? parsed.contact : "",
-    message: typeof parsed.message === "string" ? parsed.message : "",
-    app: typeof parsed.app === "string" ? parsed.app : "",
-    destination: typeof parsed.destination === "string" ? parsed.destination : "",
-    state: typeof parsed.state === "string" ? parsed.state : "",
-    direction: typeof parsed.direction === "string" ? parsed.direction : "",
-    hour: Number.isFinite(Number(parsed.hour)) ? Number(parsed.hour) : -1,
-    minute: Number.isFinite(Number(parsed.minute)) ? Number(parsed.minute) : 0,
-    seconds: Number.isFinite(Number(parsed.seconds)) ? Number(parsed.seconds) : 0,
-    label: typeof parsed.label === "string" ? parsed.label : ""
-  };
-}
-
-async function detectAction(message) {
-  try {
-    const response = await groq.chat.completions.create({
-      model: CHAT_MODEL,
-      messages: [
-        { role: "system", content: ACTION_SYSTEM_PROMPT },
-        { role: "user", content: message }
-      ],
-      temperature: 0
-    });
-    const raw = response.choices?.[0]?.message?.content?.trim() || "";
-    console.log("Action brain said:", raw);
-    return parseActionResponse(raw);
-  } catch (error) {
-    console.error("Action error:", error);
     return null;
   }
 }
@@ -461,23 +308,6 @@ function decodeXmlText(raw) {
     .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
     .replace(/&#(\d+);/g, (_, dec) => String.fromCharCode(Number(dec)))
     .replace(/\s+/g, " ")
-    .trim();
-}
-
-function shouldSearchWeb(message) {
-  const lower = String(message || "").trim().toLowerCase();
-  if (!lower || lower.length < 4) return false;
-  if (lower.includes("who am i") || lower.includes("about me")) return false;
-  return /\b(search|google|look up|find online|news|headline|headlines|latest|today|yesterday|right now|current|currently|score|match|won|winner|champion|price|rate|bitcoin|btc|ethereum|eth|crypto|gold|silver|stock|share|dollar|usd|eur|inr|rupee|exchange|who is|who won|what happened|trending|release date|box office|2025|2026|2027)\b/i.test(
-    lower
-  );
-}
-
-function cleanWebQuery(message) {
-  return String(message || "")
-    .replace(/^(?:hey\s+vamshi|vamshi|jarvis)[,\s]*/i, "")
-    .replace(/^(?:please\s+)?(?:search(?:\s+the\s+web)?(?:\s+for)?|google|look\s+up|find\s+online|tell\s+me(?:\s+about)?|what\s+is\s+the)\s+/i, "")
-    .replace(/[?!.]+$/g, "")
     .trim();
 }
 
@@ -591,19 +421,242 @@ async function fetchLiveMarketRates(lowerMsg) {
   return lines;
 }
 
-async function fetchLiveWebContext(message) {
-  if (!shouldSearchWeb(message)) return "";
-  const query = cleanWebQuery(message);
-  if (!query) return "";
+// --- NEURAL SPEECH (TTS) ---
+function cleanTextForSpeech(raw) {
+  return String(raw || "")
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/https?:\/\/\S+/gi, "")
+    .replace(/[*_~#>|]/g, "")
+    .replace(/^\s*[-•]\s+/gm, "")
+    .replace(/\p{Extended_Pictographic}/gu, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 800);
+}
 
-  const lower = message.toLowerCase();
+async function synthesizeGroqTTS(text) {
+  if (!process.env.GROQ_API_KEY || text.length > GROQ_TTS_MAX_CHARS) return null;
+  const response = await fetch("https://api.groq.com/openai/v1/audio/speech", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${process.env.GROQ_API_KEY}`,
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify({
+      model: GROQ_TTS_MODEL,
+      voice: GROQ_TTS_VOICE,
+      input: text,
+      response_format: "wav"
+    }),
+    signal: AbortSignal.timeout(8000)
+  });
+  if (!response.ok) {
+    const errText = await response.text().catch(() => "");
+    throw new Error(`Groq TTS ${response.status}: ${errText.slice(0, 120)}`);
+  }
+  const buffer = Buffer.from(await response.arrayBuffer());
+  if (buffer.length < 100) throw new Error("Groq TTS returned empty audio");
+  return { buffer, contentType: "audio/wav", provider: "groq-orpheus" };
+}
+
+async function synthesizeEdgeTTS(text, voicePref) {
+  const { MsEdgeTTS, OUTPUT_FORMAT } = await import("msedge-tts");
+  const voiceName = voicePref === "indian" ? EDGE_VOICE_INDIAN : EDGE_VOICE_JARVIS;
+  const tts = new MsEdgeTTS();
+  try {
+    await tts.setMetadata(voiceName, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
+    const { audioStream } = tts.toStream(text);
+    const buffer = await new Promise((resolve, reject) => {
+      const chunks = [];
+      const timer = setTimeout(() => {
+        audioStream.destroy();
+        reject(new Error("Edge TTS timed out"));
+      }, 10000);
+      audioStream.on("data", (chunk) => chunks.push(chunk));
+      audioStream.on("end", () => {
+        clearTimeout(timer);
+        resolve(Buffer.concat(chunks));
+      });
+      audioStream.on("error", (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+    if (buffer.length < 100) throw new Error("Edge TTS returned empty audio");
+    return { buffer, contentType: "audio/mpeg", provider: "edge-neural" };
+  } finally {
+    try {
+      tts.close();
+    } catch {}
+  }
+}
+
+async function synthesizeSpeech(rawText, voicePref = "jarvis") {
+  const cleaned = cleanTextForSpeech(rawText);
+  if (!cleaned) return null;
+  const pref = String(voicePref || "jarvis").toLowerCase();
+  if (pref !== "indian" && cleaned.length <= GROQ_TTS_MAX_CHARS && process.env.GROQ_API_KEY) {
+    try {
+      const result = await synthesizeGroqTTS(cleaned);
+      if (result) return result;
+    } catch (error) {
+      console.warn("Groq TTS fallback -> Edge:", error.message);
+    }
+  }
+  try {
+    return await synthesizeEdgeTTS(cleaned, pref);
+  } catch (error) {
+    console.error("Edge TTS failed:", error.message);
+    return null;
+  }
+}
+// --- UNIFIED SITUATIONAL AI BRAIN ---
+function buildBrainPrompt({ allowActions, fullAgent, memories, phoneState }) {
+  const nowIst = new Date().toLocaleString("en-IN", {
+    timeZone: "Asia/Kolkata",
+    dateStyle: "full",
+    timeStyle: "short"
+  });
+
+  const phoneToolsBlock = !allowActions
+    ? ""
+    : fullAgent
+      ? `PHONE & SENSOR TOOLS (return ONLY ONE JSON object when the user's situation calls for it):
+- see_screen: {"action":"see_screen","question":"concise instruction for screen vision"}
+  Use whenever the user refers to what's on their phone screen, an app/chat/meme/post/article they're looking at, or asks to summarize/reply to something on screen — regardless of phrasing.
+- see_back_camera: {"action":"see_back_camera","question":"concise instruction for back camera"}
+  Use whenever the user asks about an object, paper, book, bottle, food, label, surroundings, or something in front of the rear camera.
+- see_front_camera: {"action":"see_front_camera","question":"concise instruction for front camera"}
+  Use whenever the user asks how they look, what they're wearing, who is next to them, or whether you recognize them.
+- save_face: {"action":"save_face","question":"save Rakesh's face"}
+  Use when the user asks you to remember, scan, or learn their face.
+- forget_face: {"action":"forget_face"}
+- stop_screen_share: {"action":"stop_screen_share"}
+- youtube_search: {"action":"youtube_search","query":"search text"}
+- whatsapp: {"action":"whatsapp","contact":"name","message":"optional text"}
+- call: {"action":"call","contact":"name"}
+- open_app: {"action":"open_app","app":"app name"}
+- navigate: {"action":"navigate","destination":"place"}
+- flashlight: {"action":"flashlight","state":"on"} ("on" or "off" — also infer from situations like "it's dark here")
+- volume: {"action":"volume","direction":"up"} ("up", "down", "mute", "unmute", "max")
+- battery: {"action":"battery"}
+- alarm: {"action":"alarm","hour":7,"minute":30,"label":"wake up"} (24-hour format)
+- timer: {"action":"timer","seconds":300,"label":"tea"}
+- lock_screen: {"action":"lock_screen"}
+- screenshot: {"action":"screenshot"}
+- go_home: {"action":"go_home"}
+- go_back: {"action":"go_back"}`
+      : `PHONE TOOLS (return ONLY ONE JSON object when the user wants a phone action):
+- whatsapp: {"action":"whatsapp","contact":"name","message":"optional text"}
+- call: {"action":"call","contact":"name"}
+- open_app: {"action":"open_app","app":"app name"}
+- navigate: {"action":"navigate","destination":"place"}
+- flashlight: {"action":"flashlight","state":"on"} ("on" or "off")
+- volume: {"action":"volume","direction":"up"} ("up", "down", "mute", "unmute", "max")
+- battery: {"action":"battery"}
+- alarm: {"action":"alarm","hour":7,"minute":30,"label":"wake up"} (24-hour format)
+- timer: {"action":"timer","seconds":300,"label":"tea"}
+- lock_screen: {"action":"lock_screen"}
+- screenshot: {"action":"screenshot"}
+- go_home: {"action":"go_home"}
+- go_back: {"action":"go_back"}`;
+
+  const serverToolsBlock = `BACKEND KNOWLEDGE TOOLS (return ONLY ONE JSON object when you need live external info or to update memory):
+- web_search: {"use_tool":"web_search","query":"concise search query"}
+  Use for ANY question about current events, latest news, live sports scores, winners, prices, crypto/currency rates, recent releases, or anything recent you aren't 100% sure of.
+- weather: {"use_tool":"weather","city":"city name"}
+  Use for weather, temperature, rain, or umbrella/outfit questions for a city.
+- save_memory: {"use_tool":"save_memory","fact":"concise fact about Rakesh"}
+  Use when Rakesh shares personal facts, numbers, preferences, or birthdays he wants remembered — even without saying "remember that".
+- forget_memory: {"use_tool":"forget_memory","keyword":"keyword to delete"}
+  Use when Rakesh wants to delete a saved personal fact.`;
+
+  let prompt = `${BASE_SYSTEM_PROMPT}
+
+Current date/time in India (IST): ${nowIst}
+${phoneState ? `Live phone state: ${phoneState}` : ""}
+
+HOW TO RESPOND:
+Understand the user's natural intent and situation (never require magic trigger phrases). Use recent conversation history to resolve pronouns like "him", "her", "it", or "turn it off".
+Output mode:
+1. If a tool is needed, reply ONLY with a single valid JSON object (no extra words, no markdown fences).
+2. If you can answer directly right now (chat, advice, general knowledge, time/date, saved personal facts), reply directly in 1 to 3 natural spoken sentences — NO JSON.
+
+${phoneToolsBlock ? phoneToolsBlock + "\n\n" : ""}${serverToolsBlock}`;
+
+  if (memories && memories.length > 0) {
+    const factsText = memories.map((m) => `- ${m.fact}`).join("\n");
+    prompt += `\n\nSaved long-term memories about Rakesh:\n${factsText}`;
+  }
+  return prompt;
+}
+
+function extractFirstJsonObject(raw) {
+  const text = String(raw || "").trim();
+  const unfenced = text.replace(/^```(?:json)?\s*/i, "").replace(/```$/i, "").trim();
+  if (unfenced.startsWith("{") && unfenced.endsWith("}")) {
+    try {
+      return JSON.parse(unfenced);
+    } catch {}
+  }
+  const start = unfenced.indexOf("{");
+  const end = unfenced.lastIndexOf("}");
+  if (start !== -1 && end > start) {
+    try {
+      return JSON.parse(unfenced.slice(start, end + 1));
+    } catch {}
+  }
+  return null;
+}
+
+function toIntOr(val, fallback) {
+  if (val === null || val === undefined || val === "") return fallback;
+  const n = Number(val);
+  return Number.isFinite(n) ? Math.trunc(n) : fallback;
+}
+
+function normalizePhoneAction(parsed, allowedActions) {
+  if (!parsed || typeof parsed !== "object") return null;
+  const actionType = String(parsed.action || parsed.type || "").trim();
+  if (!allowedActions.includes(actionType)) return null;
+
+  return {
+    type: actionType,
+    contact: typeof parsed.contact === "string" ? parsed.contact.trim() : "",
+    message: typeof parsed.message === "string" ? parsed.message.trim() : "",
+    app: typeof parsed.app === "string" ? parsed.app.trim() : "",
+    destination: typeof parsed.destination === "string" ? parsed.destination.trim() : "",
+    state: typeof parsed.state === "string" ? parsed.state.trim() : "",
+    direction: typeof parsed.direction === "string" ? parsed.direction.trim() : "",
+    hour: toIntOr(parsed.hour, -1),
+    minute: toIntOr(parsed.minute, 0),
+    seconds: toIntOr(parsed.seconds, 0),
+    label: typeof parsed.label === "string" ? parsed.label.trim() : "",
+    question: typeof parsed.question === "string" ? parsed.question.trim() : "",
+    query: typeof parsed.query === "string" ? parsed.query.trim() : ""
+  };
+}
+
+function sanitizeSpokenText(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "I hit a snag there, Rakesh. Try again.";
+  if (s.startsWith("{") && s.endsWith("}")) {
+    return "I didn't quite catch that, Rakesh. Could you say it once more?";
+  }
+  return s;
+}
+
+async function runLiveWebSearchQuery(rawQuery) {
+  const query = String(rawQuery || "").replace(/[?!.]+$/g, "").trim();
+  if (!query) return "";
   const isGeneralNews = /^(?:latest|today'?s?|top|breaking|current)?\s*(?:news|headlines?)(?:\s+(?:today|now|india))?$/i.test(query);
 
   const [gNews, bNews, wiki, market] = await Promise.all([
     fetchGoogleNews(query, isGeneralNews),
     fetchBingNews(isGeneralNews ? "top news India today" : query),
     isGeneralNews ? Promise.resolve(null) : fetchWikipediaSummary(query),
-    fetchLiveMarketRates(lower)
+    fetchLiveMarketRates(query.toLowerCase())
   ]);
 
   const sections = [];
@@ -617,56 +670,134 @@ async function fetchLiveWebContext(message) {
   return `Current date/time in India (IST): ${nowIst}\n\n` + sections.join("\n\n");
 }
 
-async function getChatReply(message) {
+async function executeServerTool(toolObj, originalMessage) {
+  const toolName = String(toolObj?.use_tool || "").trim();
+  if (toolName === "weather") {
+    const city = String(toolObj.city || "").trim();
+    const wReply = await fetchWeatherForCity(city);
+    return {
+      directReply: wReply || (city
+        ? `I couldn't fetch the weather for ${city} right now.`
+        : "Which city should I check the weather for, Rakesh?"),
+      contextBlock: wReply ? `Live weather result: ${wReply}` : ""
+    };
+  }
+  if (toolName === "save_memory") {
+    const fact = String(toolObj.fact || "").trim();
+    if (fact.length > 2) {
+      await addMemory(fact);
+      return { directReply: null, contextBlock: `Memory saved: "${fact}". Confirm warmly in 1 natural sentence.` };
+    }
+  }
+  if (toolName === "forget_memory") {
+    const kw = String(toolObj.keyword || "").trim();
+    const removed = await forgetMemory(kw);
+    return {
+      directReply: null,
+      contextBlock: removed > 0
+        ? `Deleted ${removed} saved memory item(s) matching "${kw}". Confirm briefly.`
+        : `No saved memory matched "${kw}". Let Rakesh know casually.`
+    };
+  }
+  if (toolName === "web_search") {
+    const q = String(toolObj.query || originalMessage).trim();
+    const webData = await runLiveWebSearchQuery(q);
+    return {
+      directReply: null,
+      contextBlock: webData
+        ? `Live web search results for "${q}":\n${webData}\n\nUse these real-time facts to answer Rakesh naturally in 1 to 3 crisp spoken sentences without inventing numbers.`
+        : `Web search for "${q}" returned no live results right now. Answer honestly if unsure and keep it brief.`
+    };
+  }
+  return { directReply: null, contextBlock: "" };
+}
+
+async function runAssistBrain(message, options = {}) {
+  const allowActions = options.allowActions !== false;
+  const fullAgent = Boolean(options.fullAgent);
+  const phoneState = String(options.phoneState || "").trim();
+  const allowedActions = fullAgent ? FULL_AGENT_ACTIONS : BASIC_ACTIONS;
+
   const memoryReply = await handleMemoryCommand(message);
   if (memoryReply) {
     await saveMessage("user", message);
     await saveMessage("assistant", memoryReply);
-    return memoryReply;
+    return { action: null, reply: memoryReply };
   }
 
-  const weatherReply = await tryHandleWeather(message);
-  if (weatherReply) {
-    await saveMessage("user", message);
-    await saveMessage("assistant", weatherReply);
-    return weatherReply;
-  }
-
-  const [recentMessages, memories, liveWebContext] = await Promise.all([
-    getRecentMessages(20),
-    getAllMemories(50),
-    fetchLiveWebContext(message)
+  const [recentMessages, memories] = await Promise.all([
+    getRecentMessages(14),
+    getAllMemories(50)
   ]);
 
-  let systemContent = BASE_SYSTEM_PROMPT;
-  if (memories.length > 0) {
-    const factsText = memories.map((m) => `- ${m.fact}`).join("\n");
-    systemContent += `\n\nSaved long-term memories about Rakesh:\n${factsText}`;
-  }
-  if (liveWebContext) {
-    systemContent += `\n\nLive web search results (use these real-time facts to answer accurately in 1 to 3 crisp spoken sentences, never invent numbers or scores not in the results):\n${liveWebContext}`;
-  }
+  const systemContent = buildBrainPrompt({ allowActions, fullAgent, memories, phoneState });
+  const historyMsgs = recentMessages.map((m) => ({
+    role: m.role === "assistant" ? "assistant" : "user",
+    content: m.content
+  }));
 
-  const llmMessages = [
-    { role: "system", content: systemContent },
-    ...recentMessages.map((m) => ({
-      role: m.role === "assistant" ? "assistant" : "user",
-      content: m.content
-    })),
-    { role: "user", content: message }
-  ];
-
-  const response = await groq.chat.completions.create({
+  const firstResp = await groq.chat.completions.create({
     model: CHAT_MODEL,
-    messages: llmMessages,
-    temperature: liveWebContext ? 0.3 : 0.75
+    messages: [
+      { role: "system", content: systemContent },
+      ...historyMsgs,
+      { role: "user", content: message }
+    ],
+    temperature: 0.25
   });
 
-  const reply =
-    response.choices?.[0]?.message?.content?.trim() || "I hit a snag there, Rakesh. Try again.";
+  const raw = firstResp.choices?.[0]?.message?.content?.trim() || "";
+  const parsed = extractFirstJsonObject(raw);
+
+  if (allowActions && parsed) {
+    const actionObj = normalizePhoneAction(parsed, allowedActions);
+    if (actionObj) {
+      await saveMessage("user", message);
+      await saveMessage("assistant", `[Action: ${actionObj.type}]`);
+      return { action: actionObj, reply: null };
+    }
+  }
+
+  if (parsed && parsed.use_tool) {
+    const toolResult = await executeServerTool(parsed, message);
+    if (toolResult.directReply && !toolResult.contextBlock) {
+      await saveMessage("user", message);
+      await saveMessage("assistant", toolResult.directReply);
+      return { action: null, reply: toolResult.directReply };
+    }
+
+    if (toolResult.contextBlock) {
+      const followResp = await groq.chat.completions.create({
+        model: CHAT_MODEL,
+        messages: [
+          { role: "system", content: `${BASE_SYSTEM_PROMPT}\n\n${toolResult.contextBlock}` },
+          ...historyMsgs.slice(-6),
+          { role: "user", content: message }
+        ],
+        temperature: 0.35
+      });
+      const finalReply = sanitizeSpokenText(followResp.choices?.[0]?.message?.content);
+      await saveMessage("user", message);
+      await saveMessage("assistant", finalReply);
+      return { action: null, reply: finalReply };
+    }
+  }
+
+  const directText = parsed?.reply ? String(parsed.reply) : raw;
+  const reply = sanitizeSpokenText(directText);
   await saveMessage("user", message);
   await saveMessage("assistant", reply);
-  return reply;
+  return { action: null, reply };
+}
+
+async function detectAction(message) {
+  const result = await runAssistBrain(message, { allowActions: true, fullAgent: false });
+  return result.action;
+}
+
+async function getChatReply(message) {
+  const result = await runAssistBrain(message, { allowActions: false, fullAgent: false });
+  return result.reply;
 }
 
 function toDataUrl(imageInput) {
@@ -735,7 +866,7 @@ async function askVision(message, liveDataUrl, refDataUrl, saveFace) {
 app.get("/", async (req, res) => {
   const connected = await ensureDbReady();
   res.send(
-    `Vamshi backend is running (memory: ${connected ? "neon" : "in-memory"}, voice: neural, vision: face-ready)`
+    `Vamshi backend is running (memory: ${connected ? "neon" : "in-memory"}, voice: neural, vision: face-ready, brain: unified)`
   );
 });
 
@@ -814,18 +945,14 @@ app.post("/assist", async (req, res) => {
     const message = String(req.body?.message || "").trim();
     if (!message) return res.status(400).json({ action: null, reply: "Say that again, Rakesh." });
 
-    const memoryReply = await handleMemoryCommand(message);
-    if (memoryReply) {
-      await saveMessage("user", message);
-      await saveMessage("assistant", memoryReply);
-      return res.json({ action: null, reply: memoryReply });
-    }
-
-    const action = await detectAction(message);
-    if (action) return res.json({ action, reply: null });
-
-    const reply = await getChatReply(message);
-    res.json({ action: null, reply });
+    const fullAgent = req.body?.capabilities === "full_agent_v2";
+    const phoneState = String(req.body?.phoneState || "").trim();
+    const result = await runAssistBrain(message, {
+      allowActions: true,
+      fullAgent,
+      phoneState
+    });
+    res.json(result);
   } catch (error) {
     console.error("Assist error:", error);
     res.status(500).json({ action: null, reply: "My systems are offline for a moment, sir." });
