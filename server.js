@@ -49,7 +49,12 @@ const FULL_AGENT_ACTIONS = [
   "see_front_camera",
   "save_face",
   "forget_face",
-  "stop_screen_share"
+  "stop_screen_share",
+  "answer_call",
+  "end_call",
+  "take_call_receptionist",
+  "reject_call_with_message",
+  "set_receptionist_mode"
 ];
 
 const ALLOWED_MIME_TYPES = ["image/jpeg", "image/png", "image/webp"];
@@ -547,7 +552,12 @@ function buildBrainPrompt({ allowActions, fullAgent, memories, phoneState }) {
 - lock_screen: {"action":"lock_screen"}
 - screenshot: {"action":"screenshot"}
 - go_home: {"action":"go_home"}
-- go_back: {"action":"go_back"}`
+- go_back: {"action":"go_back"}
+- answer_call: {"action":"answer_call","speaker":false} (set speaker:true if user wants speakerphone)
+- end_call: {"action":"end_call"} (decline, reject, cut, or hang up active/ringing call)
+- take_call_receptionist: {"action":"take_call_receptionist"} (answer ringing call on speakerphone and take a message as Rakesh's AI receptionist)
+- reject_call_with_message: {"action":"reject_call_with_message","message":"short polite busy text"} (decline call and auto-text the caller)
+- set_receptionist_mode: {"action":"set_receptionist_mode","state":"on"} ("on" or "off" — auto-handle incoming calls when Rakesh says he is busy/driving/in a meeting)`
       : `PHONE ACTIONS:
 - whatsapp: {"action":"whatsapp","contact":"name","message":"optional text"}
 - call: {"action":"call","contact":"name"}
@@ -588,6 +598,9 @@ EXAMPLES:
 - User: "what is the dollar to rupee rate today?" -> {"use_tool":"web_search","query":"dollar to rupee rate today"}
 - User: "should I carry an umbrella in Hyderabad?" -> {"use_tool":"weather","city":"Hyderabad"}
 - User: "tell me a one line joke" -> {"reply":"Why don't scientists trust atoms? Because they make up everything, Rakesh."}
+- User: "take this call for me" -> {"action":"take_call_receptionist"}
+- User: "decline and tell them I am driving" -> {"action":"reject_call_with_message","message":"Hi, Rakesh is driving right now and will call you back soon."}
+- User: "turn on call receptionist, I am in a meeting" -> {"action":"set_receptionist_mode","state":"on"}
 
 ${phoneToolsBlock ? phoneToolsBlock + "\n\n" : ""}${serverToolsBlock}`;
 
@@ -679,7 +692,8 @@ function normalizePhoneAction(parsed, allowedActions) {
     seconds: toIntOr(parsed.seconds, 0),
     label: typeof parsed.label === "string" ? parsed.label.trim() : "",
     question: typeof parsed.question === "string" ? parsed.question.trim() : "",
-    query: typeof parsed.query === "string" ? parsed.query.trim() : ""
+    query: typeof parsed.query === "string" ? parsed.query.trim() : "",
+    speaker: Boolean(parsed.speaker)
   };
 }
 
@@ -1045,6 +1059,61 @@ app.post("/vision", async (req, res) => {
   } catch (error) {
     console.error("Vision error:", error);
     res.status(500).json({ reply: "My visual sensors are temporarily offline, sir." });
+  }
+});
+
+app.post("/call-receptionist", async (req, res) => {
+  try {
+    const callerName = String(req.body?.callerName || "caller").trim();
+    const callerNumber = String(req.body?.callerNumber || "").trim();
+    const callerText = String(req.body?.callerText || "").trim();
+    const turn = toIntOr(req.body?.turn, 0);
+
+    if (!callerText) {
+      return res.json({
+        reply: "Hi, Rakesh cannot take the call right now. Could you share a quick message for him?",
+        done: false
+      });
+    }
+
+    const label = callerName && callerName !== "unknown caller"
+      ? callerName
+      : (callerNumber || "Unknown caller");
+    const stamp = new Date().toLocaleTimeString("en-IN", {
+      timeZone: "Asia/Kolkata",
+      hour: "2-digit",
+      minute: "2-digit"
+    });
+    await addMemory(`Call note from ${label} (${stamp}): ${callerText.slice(0, 220)}`);
+    await saveMessage("user", `[Call from ${label}] ${callerText}`);
+
+    const sysPrompt = `You are Vamshi, Rakesh's polite, crisp AI phone receptionist speaking on speakerphone to ${label}.
+Output ONLY one JSON object: {"reply":"1 short natural spoken sentence with zero markdown","done":true_or_false}
+Rules:
+- Keep reply under 140 characters so TTS speaks fast.
+- If the caller already gave a clear message/reason or turn >= 1, thank them politely, say you will pass it to Rakesh right away, and set "done":true.
+- Only set "done":false if turn == 0 AND the caller only said "hello" with no reason yet.`;
+
+    const raw = await callBrainWithFallback(
+      [
+        { role: "system", content: sysPrompt },
+        { role: "user", content: `Turn: ${turn}. Caller said: ${callerText}` }
+      ],
+      { temperature: 0.2, jsonMode: true, maxTokens: 160 }
+    );
+    const parsed = extractFirstJsonObject(raw);
+    const reply = sanitizeSpokenText(
+      parsed?.reply || "Got it, I will let Rakesh know right away. Goodbye."
+    );
+    const done = turn >= 1 ? true : (parsed?.done !== undefined ? Boolean(parsed.done) : true);
+    await saveMessage("assistant", `[Receptionist to ${label}] ${reply}`);
+    res.json({ reply, done });
+  } catch (error) {
+    console.error("Call receptionist error:", error);
+    res.json({
+      reply: "Got it, I will pass your message to Rakesh right away. Have a nice day.",
+      done: true
+    });
   }
 });
 
