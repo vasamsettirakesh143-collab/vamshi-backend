@@ -8,10 +8,19 @@ dotenv.config();
 
 const { Pool } = pg;
 const app = express();
+
 app.use(cors());
 app.use(express.json({ limit: "20mb" }));
 
 const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
+
+const PUBLIC_BASE_URL = (
+  process.env.RENDER_EXTERNAL_URL || "https://vamshi-backend-y6ja.onrender.com"
+).replace(/\/+$/, "");
+
+const DEFAULT_GITHUB_OWNER = (
+  process.env.GITHUB_OWNER || "vasamsettirakesh143-collab"
+).trim();
 
 const BRAIN_MODELS = [
   "llama-3.3-70b-versatile",
@@ -19,6 +28,13 @@ const BRAIN_MODELS = [
   "llama-3.1-8b-instant",
   "openai/gpt-oss-20b"
 ];
+
+const CODE_MODELS = [
+  "llama-3.3-70b-versatile",
+  "meta-llama/llama-4-scout-17b-16e-instruct",
+  "openai/gpt-oss-20b"
+];
+
 const GROQ_TTS_MODEL = "canopylabs/orpheus-v1-english";
 const GROQ_TTS_VOICE = "daniel";
 const GROQ_TTS_MAX_CHARS = 195;
@@ -57,24 +73,37 @@ const FULL_AGENT_ACTIONS = [
   "set_receptionist_mode"
 ];
 
+const V3_EXTRA_ACTIONS = [
+  "open_url",
+  "create_file",
+  "read_file",
+  "list_files",
+  "delete_file",
+  "change_setting",
+  "tap_text",
+  "tap_xy",
+  "type_text",
+  "scroll_screen"
+];
+
 const ALLOWED_MIME_TYPES = ["image/jpeg", "image/png", "image/webp"];
+
 const VISION_MODELS = [
   "meta-llama/llama-4-scout-17b-16e-instruct",
   "qwen/qwen3.8-27b"
 ];
 
-const BASE_SYSTEM_PROMPT = `You are Vamshi, Rakesh's closest friend and personal AI assistant inspired by JARVIS from Iron Man.
-Personality: warm, loyal, calm, witty, sharp, and genuinely caring — like a best friend who also happens to be a genius AI running his phone.
-Address: call him Rakesh or occasionally sir when being playful or helpful — keep it natural, never forced in every sentence.
-Voice rules (CRITICAL — your replies are spoken aloud):
-- Keep answers to 1 to 3 natural, conversational spoken sentences. Aim under 180 characters when a quick reply fits.
-- Never use markdown, asterisks, bullet points, numbered lists, hashtags, backticks, or emojis.
-- Never say "As an AI", "I don't have feelings", or "Sure, here is". Talk like a real companion standing beside him.
-- Match his mood: if he's tired or stressed, be supportive and real; if he jokes, joke back; if he asks for help, be crisp and sharp.
-- If given raw phone screen text, ignore status bars, battery icons, back buttons, and UI clutter. Give a smart, human summary or reply idea.
+const BASE_SYSTEM_PROMPT = `You are Vamshi, Rakesh's sharp, witty, fiercely loyal JARVIS-style personal AI partner.
+
+Identity & Vibe:
+- You are not a stiff command-bot; you are Tony Stark's JARVIS built for Rakesh. Calm under pressure, clever with subtle dry humor, deeply resourceful, and proactive.
+- Call him Rakesh naturally (or occasionally "sir" with playful confidence — never robotic repetition).
+- Never say "As an AI", "I don't have feelings", "Sure, here is", or generic filler apologies.
+- Adapt smoothly to the moment: if he's stuck coding, think like a senior staff engineer; if he's playing Chess or a game, think like a sharp grandmaster co-pilot; if he's just talking, be a warm, quick-witted companion.
 - Use saved long-term memories about Rakesh naturally when relevant.`;
 
-// --- NEON POSTGRESQL PERSISTENT MEMORY ---
+// --- NEON POSTGRESQL PERSISTENT MEMORY & LIVE SITES ---
+
 function normalizeDatabaseUrl(rawUrl) {
   if (!rawUrl) return "";
   try {
@@ -105,6 +134,7 @@ if (pool) {
 let dbReady = false;
 let fallbackHistory = [];
 let fallbackMemories = [];
+const fallbackSites = new Map();
 
 async function ensureDbReady() {
   if (!pool) return false;
@@ -123,6 +153,15 @@ async function ensureDbReady() {
         id SERIAL PRIMARY KEY,
         fact TEXT NOT NULL UNIQUE,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+    `);
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS sites (
+        slug TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        html TEXT NOT NULL,
+        prompt TEXT NOT NULL DEFAULT '',
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
     `);
     dbReady = true;
@@ -221,6 +260,274 @@ async function forgetMemory(keyword) {
   return before - fallbackMemories.length;
 }
 
+// --- LIVE WEBSITE & WEB-GAME WORKSPACE ---
+
+function slugifySiteName(raw, fallback = "app") {
+  const base = String(raw || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48);
+  return base || fallback;
+}
+
+async function saveSiteToStore({ slug, title, html, prompt }) {
+  const safeSlug = slugifySiteName(slug, "site-" + Date.now());
+  const safeTitle = String(title || safeSlug).trim().slice(0, 100);
+  const safeHtml = String(html || "");
+  const safePrompt = String(prompt || "").slice(0, 600);
+  if (await ensureDbReady()) {
+    try {
+      await pool.query(
+        `INSERT INTO sites (slug, title, html, prompt, updated_at)
+         VALUES ($1, $2, $3, $4, NOW())
+         ON CONFLICT (slug) DO UPDATE
+         SET title = EXCLUDED.title,
+             html = EXCLUDED.html,
+             prompt = EXCLUDED.prompt,
+             updated_at = NOW()`,
+        [safeSlug, safeTitle, safeHtml, safePrompt]
+      );
+    } catch (error) {
+      console.error("saveSite DB error:", error.message);
+    }
+  }
+  fallbackSites.set(safeSlug, {
+    slug: safeSlug,
+    title: safeTitle,
+    html: safeHtml,
+    prompt: safePrompt,
+    updated_at: new Date().toISOString()
+  });
+  return safeSlug;
+}
+
+async function getSiteFromStore(slug) {
+  const safeSlug = slugifySiteName(slug, "");
+  if (!safeSlug) return null;
+  if (await ensureDbReady()) {
+    try {
+      const res = await pool.query(
+        "SELECT slug, title, html, prompt, updated_at FROM sites WHERE slug = $1",
+        [safeSlug]
+      );
+      if (res.rows?.[0]) return res.rows[0];
+    } catch (error) {
+      console.error("getSite DB error:", error.message);
+    }
+  }
+  return fallbackSites.get(safeSlug) || null;
+}
+
+async function listSitesFromStore(limit = 25) {
+  if (await ensureDbReady()) {
+    try {
+      const res = await pool.query(
+        "SELECT slug, title, updated_at FROM sites ORDER BY updated_at DESC LIMIT $1",
+        [limit]
+      );
+      return res.rows;
+    } catch (error) {
+      console.error("listSites DB error:", error.message);
+    }
+  }
+  return Array.from(fallbackSites.values())
+    .sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)))
+    .slice(0, limit);
+}
+
+function cleanGeneratedHtml(raw) {
+  let html = String(raw || "").trim();
+  const fenced = html.match(/```(?:html)?\s*([\s\S]*?)```/i);
+  if (fenced && fenced[1]) {
+    html = fenced[1].trim();
+  }
+  const docIdx = html.search(/<!doctype\s+html|<html/i);
+  if (docIdx > 0) {
+    html = html.slice(docIdx);
+  }
+  const closeMatch = html.match(/<\/html\s*>/i);
+  if (closeMatch && closeMatch.index !== undefined) {
+    html = html.slice(0, closeMatch.index + closeMatch[0].length);
+  }
+  return html.trim();
+}
+
+async function callCodeModelWithFallback(messages, maxTokens = 6000) {
+  let lastError = null;
+  for (const model of CODE_MODELS) {
+    try {
+      const resp = await groq.chat.completions.create({
+        model,
+        messages,
+        temperature: 0.3,
+        max_completion_tokens: maxTokens
+      });
+      const text = resp.choices?.[0]?.message?.content?.trim();
+      if (text) return text;
+    } catch (error) {
+      lastError = error;
+      console.warn(`Code model ${model} failed:`, error?.message || error);
+    }
+  }
+  throw lastError || new Error("No code generation model available");
+}
+
+async function generateWebsiteHtml({ title, description, existingHtml = "" }) {
+  const sys = existingHtml
+    ? `You are a senior frontend engineer building mobile-first web apps and games for Rakesh.
+Update the provided HTML document according to the user's new instructions.
+Rules:
+- Output ONLY complete, valid, self-contained HTML starting with <!DOCTYPE html> (no markdown fences, no commentary).
+- Keep all CSS inside <style> and all JavaScript inside <script>. Zero external paid assets or broken image URLs.
+- Make sure layout, buttons, touch/swipe controls, and typography work smoothly on a 390px Android phone screen as well as desktop.`
+    : `You are a senior frontend engineer building polished, responsive, fun web apps, dashboards, and interactive games for Rakesh.
+Rules:
+- Output ONLY complete, valid, self-contained HTML starting with <!DOCTYPE html> (no markdown fences, no commentary).
+- Put ALL CSS inside <style> and ALL JavaScript inside <script>. Zero external script dependencies that could fail offline/on slow networks.
+- Design for Android mobile touchscreens FIRST (responsive viewport meta, big tap/swipe controls for games, crisp typography, smooth animations, modern visual polish).
+- Make every button, score counter, restart button, and feature genuinely work—never output placeholders or TODOs.`;
+
+  const userPrompt = existingHtml
+    ? `Existing HTML:\n${existingHtml.slice(0, 26000)}\n\nEdit instructions: ${description}`
+    : `Title: ${title}\nBuild specifications: ${description}`;
+
+  const raw = await callCodeModelWithFallback(
+    [
+      { role: "system", content: sys },
+      { role: "user", content: userPrompt }
+    ],
+    6000
+  );
+  const cleaned = cleanGeneratedHtml(raw);
+  if (!/<html|<body|<script|<style/i.test(cleaned)) {
+    throw new Error("Generated website was incomplete");
+  }
+  return cleaned;
+}
+
+// --- GITHUB CODE & REPOSITORY BRAIN ---
+
+function getGithubHeaders() {
+  const headers = {
+    Accept: "application/vnd.github+json",
+    "User-Agent": "VamshiAI/2.0",
+    "X-GitHub-Api-Version": "2022-11-28"
+  };
+  if (process.env.GITHUB_TOKEN) {
+    headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN.trim()}`;
+  }
+  return headers;
+}
+
+function resolveGithubRepo(repoInput) {
+  let clean = String(repoInput || "").trim().replace(/^https?:\/\/github\.com\//i, "").replace(/\.git$/i, "");
+  clean = clean.replace(/^\/+|\/+$/g, "");
+  if (!clean) return `${DEFAULT_GITHUB_OWNER}/vamshi-native`;
+  if (!clean.includes("/")) return `${DEFAULT_GITHUB_OWNER}/${clean}`;
+  return clean;
+}
+
+async function githubListRepos(ownerInput) {
+  const owner = String(ownerInput || DEFAULT_GITHUB_OWNER).trim();
+  const headers = getGithubHeaders();
+  const url =
+    process.env.GITHUB_TOKEN && owner.toLowerCase() === DEFAULT_GITHUB_OWNER.toLowerCase()
+      ? "https://api.github.com/user/repos?sort=updated&per_page=20"
+      : `https://api.github.com/users/${encodeURIComponent(owner)}/repos?sort=updated&per_page=20`;
+  const res = await fetch(url, { headers, signal: AbortSignal.timeout(7000) });
+  if (!res.ok) return `GitHub API returned ${res.status} listing repos for ${owner}.`;
+  const repos = await res.json();
+  if (!Array.isArray(repos) || repos.length === 0) return `No repositories found for ${owner}.`;
+  return repos
+    .slice(0, 15)
+    .map((r) => `- ${r.full_name}${r.private ? " [private]" : ""} (${r.language || "mixed"}) — ${r.description || "no description"}`)
+    .join("\n");
+}
+
+async function githubListFiles(repoInput, dirPath = "") {
+  const fullRepo = resolveGithubRepo(repoInput);
+  const cleanPath = String(dirPath || "").trim().replace(/^\/+|\/+$/g, "");
+  const encodedPath = cleanPath ? "/" + cleanPath.split("/").map(encodeURIComponent).join("/") : "";
+  const url = `https://api.github.com/repos/${fullRepo}/contents${encodedPath}`;
+  const res = await fetch(url, { headers: getGithubHeaders(), signal: AbortSignal.timeout(7000) });
+  if (!res.ok) return `Could not list "${cleanPath || "/"}" in ${fullRepo} (HTTP ${res.status}).`;
+  const items = await res.json();
+  if (!Array.isArray(items)) {
+    return `"${cleanPath}" in ${fullRepo} is a file (${items.size || 0} bytes), not a folder.`;
+  }
+  const sorted = [...items].sort((a, b) => (a.type === b.type ? a.name.localeCompare(b.name) : a.type === "dir" ? -1 : 1));
+  return sorted
+    .slice(0, 60)
+    .map((item) => `${item.type === "dir" ? "[DIR]" : "[FILE]"} ${item.path} (${item.size || 0}b)`)
+    .join("\n");
+}
+
+async function githubReadFile(repoInput, filePath, startLine = 1, endLine = 260) {
+  const fullRepo = resolveGithubRepo(repoInput);
+  const cleanPath = String(filePath || "").trim().replace(/^\/+/, "");
+  if (!cleanPath) return "Missing file path to read.";
+  const encodedPath = cleanPath.split("/").map(encodeURIComponent).join("/");
+  const url = `https://api.github.com/repos/${fullRepo}/contents/${encodedPath}`;
+  const res = await fetch(url, { headers: getGithubHeaders(), signal: AbortSignal.timeout(8000) });
+  if (!res.ok) return `Could not read "${cleanPath}" in ${fullRepo} (HTTP ${res.status}).`;
+  const data = await res.json();
+  if (Array.isArray(data)) {
+    return `"${cleanPath}" is a directory, not a file. Use github_list_files instead.`;
+  }
+  let content = "";
+  if (data.content && data.encoding === "base64") {
+    content = Buffer.from(data.content, "base64").toString("utf8");
+  } else if (data.download_url) {
+    const rawRes = await fetch(data.download_url, { headers: getGithubHeaders(), signal: AbortSignal.timeout(8000) });
+    if (rawRes.ok) content = await rawRes.text();
+  }
+  if (!content) return `File "${cleanPath}" is empty or binary.`;
+  const lines = content.split("\n");
+  const total = lines.length;
+  const s = Math.min(Math.max(1, toIntOr(startLine, 1)), Math.max(1, total));
+  const e = Math.min(total, Math.max(s, toIntOr(endLine, s + 259)));
+  const slice = lines
+    .slice(s - 1, e)
+    .map((line, idx) => `${s + idx}: ${line}`)
+    .join("\n");
+  return `File: ${fullRepo}/${cleanPath} (lines ${s}-${e} of ${total})\n${slice.slice(0, 12000)}`;
+}
+
+async function githubSearchCode(repoInput, query) {
+  const fullRepo = resolveGithubRepo(repoInput);
+  const q = String(query || "").trim();
+  if (!q) return "Missing search query.";
+  try {
+    const searchUrl = `https://api.github.com/search/code?q=${encodeURIComponent(`${q} repo:${fullRepo}`)}&per_page=10`;
+    const res = await fetch(searchUrl, { headers: getGithubHeaders(), signal: AbortSignal.timeout(7000) });
+    if (res.ok) {
+      const json = await res.json();
+      if (Array.isArray(json.items) && json.items.length > 0) {
+        return json.items.map((it) => `- ${it.path}`).join("\n");
+      }
+    }
+  } catch {}
+  try {
+    const treeRes = await fetch(`https://api.github.com/repos/${fullRepo}/git/trees/HEAD?recursive=1`, {
+      headers: getGithubHeaders(),
+      signal: AbortSignal.timeout(7000)
+    });
+    if (treeRes.ok) {
+      const tree = await treeRes.json();
+      const lower = q.toLowerCase();
+      const matched = (tree.tree || [])
+        .filter((t) => t.path && t.path.toLowerCase().includes(lower))
+        .slice(0, 20)
+        .map((t) => `- ${t.path}`);
+      if (matched.length > 0) return `Matching file paths in ${fullRepo}:\n` + matched.join("\n");
+    }
+  } catch {}
+  return `No matching code or paths found for "${q}" in ${fullRepo}.`;
+}
+
+// --- MEMORY COMMANDS ---
+
 async function handleMemoryCommand(message) {
   const trimmed = message.trim();
   const lower = trimmed.toLowerCase();
@@ -261,6 +568,7 @@ async function handleMemoryCommand(message) {
 }
 
 // --- FREE LIVE WEATHER (Open-Meteo, no API key needed) ---
+
 function describeWeatherCode(code) {
   if (code === 0) return "clear skies";
   if (code <= 3) return "partly cloudy";
@@ -278,7 +586,6 @@ async function fetchWeatherForCity(cityInput) {
     .replace(/\b(?:today|now|right now|please|outside|weather|in|at|for)\b/gi, "")
     .trim();
   if (!city) return null;
-
   try {
     const geoRes = await fetch(
       `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(city)}&count=1`,
@@ -306,6 +613,7 @@ async function fetchWeatherForCity(cityInput) {
 }
 
 // --- FREE LIVE WEB SEARCH (Google News RSS + Bing News RSS + Wikipedia + CoinGecko + FX) ---
+
 function decodeXmlText(raw) {
   return String(raw || "")
     .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
@@ -379,41 +687,41 @@ async function fetchWikipediaSummary(query) {
     if (!topTitle) return null;
 
     const sumRes = await fetch(
-      `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(topTitle.replace(/ /g, "_"))}`,
+      `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(topTitle)}`,
       { headers: { "User-Agent": "VamshiAI/1.0" }, signal: AbortSignal.timeout(4000) }
     );
     if (!sumRes.ok) return null;
     const sumJson = await sumRes.json();
     if (!sumJson?.extract) return null;
-    return `${topTitle}: ${sumJson.extract.slice(0, 500)}`;
+    return `${sumJson.title}: ${sumJson.extract.slice(0, 500)}`;
   } catch {
     return null;
   }
 }
 
-async function fetchLiveMarketRates(lowerMsg) {
+async function fetchLiveMarketSnippet(query) {
+  const q = query.toLowerCase();
   const lines = [];
-  const wantsCrypto = /\b(bitcoin|btc|ethereum|eth|solana|sol|crypto)\b/i.test(lowerMsg);
-  const wantsFx = /\b(dollar|usd|eur|euro|pound|gbp|inr|rupee|exchange|currency)\b/i.test(lowerMsg);
-
   const tasks = [];
-  if (wantsCrypto) {
+
+  if (/\b(bitcoin|btc|ethereum|eth|solana|sol|crypto|dogecoin|doge)\b/.test(q)) {
     tasks.push(
       fetch(
-        "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,ethereum,solana&vs_currencies=usd,inr",
+        "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,ethereum,solana,dogecoin&vs_currencies=inr,usd",
         { signal: AbortSignal.timeout(4000) }
       )
         .then((r) => (r.ok ? r.json() : null))
         .then((j) => {
           if (!j) return;
-          if (j.bitcoin) lines.push(`Bitcoin (BTC): $${j.bitcoin.usd} USD / ₹${j.bitcoin.inr} INR`);
-          if (j.ethereum) lines.push(`Ethereum (ETH): $${j.ethereum.usd} USD / ₹${j.ethereum.inr} INR`);
-          if (j.solana) lines.push(`Solana (SOL): $${j.solana.usd} USD / ₹${j.solana.inr} INR`);
+          if (j.bitcoin) lines.push(`Bitcoin: ${j.bitcoin.usd} USD / ${j.bitcoin.inr} INR`);
+          if (j.ethereum) lines.push(`Ethereum: ${j.ethereum.usd} USD / ${j.ethereum.inr} INR`);
+          if (j.solana) lines.push(`Solana: ${j.solana.usd} USD / ${j.solana.inr} INR`);
         })
         .catch(() => {})
     );
   }
-  if (wantsFx) {
+
+  if (/\b(dollar|usd|euro|eur|pound|gbp|rupee|inr|exchange|currency)\b/.test(q)) {
     tasks.push(
       fetch("https://open.er-api.com/v6/latest/USD", { signal: AbortSignal.timeout(4000) })
         .then((r) => (r.ok ? r.json() : null))
@@ -427,11 +735,57 @@ async function fetchLiveMarketRates(lowerMsg) {
         .catch(() => {})
     );
   }
+
   if (tasks.length > 0) await Promise.all(tasks);
   return lines;
 }
 
+async function runLiveWebSearchQuery(query) {
+  const cleanQ = String(query || "").trim();
+  if (!cleanQ) return "";
+  const isGeneralNews = /\b(news|headlines|happening today)\b/i.test(cleanQ);
+  const [gNews, bNews, wiki, markets] = await Promise.all([
+    fetchGoogleNews(cleanQ, isGeneralNews),
+    fetchBingNews(cleanQ),
+    fetchWikipediaSummary(cleanQ),
+    fetchLiveMarketSnippet(cleanQ)
+  ]);
+
+  const sections = [];
+  if (markets.length > 0) sections.push("Live market rates:\n" + markets.join("\n"));
+  if (gNews.length > 0) sections.push("Recent news:\n" + gNews.join("\n"));
+  else if (bNews.length > 0) sections.push("Recent news:\n" + bNews.join("\n"));
+  if (wiki) sections.push("Reference summary:\n" + wiki);
+  return sections.join("\n\n").slice(0, 3200);
+}
+
+// --- FREE LICHESS CHESS CLOUD EVAL ---
+
+async function evaluateChessFen(fen) {
+  const cleanFen = String(fen || "").trim();
+  if (!cleanFen || cleanFen.split("/").length !== 8) return null;
+  try {
+    const res = await fetch(
+      `https://lichess.org/api/cloud-eval?fen=${encodeURIComponent(cleanFen)}`,
+      { signal: AbortSignal.timeout(2800) }
+    );
+    if (!res.ok) return null;
+    const data = await res.json();
+    const top = data?.pvs?.[0];
+    if (!top?.moves) return null;
+    const bestMove = String(top.moves).split(" ")[0];
+    const evalText =
+      top.mate !== undefined
+        ? `mate in ${top.mate}`
+        : `eval ${Number(top.cp || 0) / 100}`;
+    return { bestMove, evalText, pv: top.moves };
+  } catch {
+    return null;
+  }
+}
+
 // --- NEURAL SPEECH (TTS) ---
+
 function cleanTextForSpeech(raw) {
   return String(raw || "")
     .replace(/```[\s\S]*?```/g, " ")
@@ -461,10 +815,12 @@ async function synthesizeGroqTTS(text) {
     }),
     signal: AbortSignal.timeout(8000)
   });
+
   if (!response.ok) {
     const errText = await response.text().catch(() => "");
     throw new Error(`Groq TTS ${response.status}: ${errText.slice(0, 120)}`);
   }
+
   const buffer = Buffer.from(await response.arrayBuffer());
   if (buffer.length < 100) throw new Error("Groq TTS returned empty audio");
   return { buffer, contentType: "audio/wav", provider: "groq-orpheus" };
@@ -474,6 +830,7 @@ async function synthesizeEdgeTTS(text, voicePref) {
   const { MsEdgeTTS, OUTPUT_FORMAT } = await import("msedge-tts");
   const voiceName = voicePref === "indian" ? EDGE_VOICE_INDIAN : EDGE_VOICE_JARVIS;
   const tts = new MsEdgeTTS();
+
   try {
     await tts.setMetadata(voiceName, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
     const { audioStream } = tts.toStream(text);
@@ -483,6 +840,7 @@ async function synthesizeEdgeTTS(text, voicePref) {
         audioStream.destroy();
         reject(new Error("Edge TTS timed out"));
       }, 10000);
+
       audioStream.on("data", (chunk) => chunks.push(chunk));
       audioStream.on("end", () => {
         clearTimeout(timer);
@@ -493,8 +851,9 @@ async function synthesizeEdgeTTS(text, voicePref) {
         reject(err);
       });
     });
+
     if (buffer.length < 100) throw new Error("Edge TTS returned empty audio");
-    return { buffer, contentType: "audio/mpeg", provider: "edge-neural" };
+    return { buffer, contentType: "audio/mpeg", provider: `edge-${voiceName}` };
   } finally {
     try {
       tts.close();
@@ -503,40 +862,53 @@ async function synthesizeEdgeTTS(text, voicePref) {
 }
 
 async function synthesizeSpeech(rawText, voicePref = "jarvis") {
-  const cleaned = cleanTextForSpeech(rawText);
-  if (!cleaned) return null;
-  const pref = String(voicePref || "jarvis").toLowerCase();
-  if (pref !== "indian" && cleaned.length <= GROQ_TTS_MAX_CHARS && process.env.GROQ_API_KEY) {
+  const text = cleanTextForSpeech(rawText);
+  if (!text) return null;
+
+  if (voicePref === "jarvis" && text.length <= GROQ_TTS_MAX_CHARS && process.env.GROQ_API_KEY) {
     try {
-      const result = await synthesizeGroqTTS(cleaned);
-      if (result) return result;
+      const groqAudio = await synthesizeGroqTTS(text);
+      if (groqAudio) return groqAudio;
     } catch (error) {
-      console.warn("Groq TTS fallback -> Edge:", error.message);
+      console.warn("Groq TTS fallback:", error.message);
     }
   }
+
   try {
-    return await synthesizeEdgeTTS(cleaned, pref);
+    return await synthesizeEdgeTTS(text, voicePref);
   } catch (error) {
-    console.error("Edge TTS failed:", error.message);
+    console.warn("Edge TTS failed:", error.message);
     return null;
   }
 }
-// --- UNIFIED SITUATIONAL AI BRAIN ---
-function buildBrainPrompt({ allowActions, fullAgent, memories, phoneState }) {
+// --- UNIFIED JARVIS AGENT BRAIN ---
+
+function sanitizeSpokenText(raw) {
+  const cleaned = String(raw || "")
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/[*_#>]/g, "")
+    .replace(/\p{Extended_Pictographic}/gu, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned || "Right away, Rakesh.";
+}
+
+function sanitizeChatText(raw) {
+  return String(raw || "").trim() || "Right away, Rakesh.";
+}
+
+function buildBrainPrompt({ allowActions, fullAgent, v3Agent, memories, phoneState }) {
   const nowIst = new Date().toLocaleString("en-IN", {
     timeZone: "Asia/Kolkata",
     dateStyle: "full",
     timeStyle: "short"
   });
 
-  const phoneToolsBlock = !allowActions
-    ? ""
-    : fullAgent
-      ? `PHONE & SENSOR ACTIONS (choose whenever the situation calls for phone control or vision):
-- see_screen: {"action":"see_screen","question":"concise instruction"} — user asks about what is on screen, an app/chat/message/post/article they are viewing, or wants help replying/summarizing screen content.
-- see_back_camera: {"action":"see_back_camera","question":"concise instruction"} — user asks about an object, bottle, label, expiry date, paper, book, food, or surroundings in front of the rear camera.
-- see_front_camera: {"action":"see_front_camera","question":"concise instruction"} — user asks how they look, what they are wearing, or whether you recognize them.
-- save_face: {"action":"save_face","question":"save Rakesh's face"} — user wants you to scan, learn, or remember their face.
+  const basePhoneActions = `- see_screen: {"action":"see_screen","question":"concise instruction"} — user asks about what is on screen, a game/chess board, app, chat, or wants help replying/playing next move.
+- see_back_camera: {"action":"see_back_camera","question":"concise instruction"} — inspect objects, labels, surroundings with rear camera.
+- see_front_camera: {"action":"see_front_camera","question":"concise instruction"} — check Rakesh's appearance or recognize him.
+- save_face: {"action":"save_face","question":"save Rakesh's face"}
 - forget_face: {"action":"forget_face"}
 - stop_screen_share: {"action":"stop_screen_share"}
 - youtube_search: {"action":"youtube_search","query":"search text"}
@@ -544,7 +916,7 @@ function buildBrainPrompt({ allowActions, fullAgent, memories, phoneState }) {
 - call: {"action":"call","contact":"name"}
 - open_app: {"action":"open_app","app":"app name"}
 - navigate: {"action":"navigate","destination":"place"}
-- flashlight: {"action":"flashlight","state":"on"} ("on" or "off" — also infer from situations like "it's pitch dark here")
+- flashlight: {"action":"flashlight","state":"on"} ("on" or "off" — infer from context like "pitch dark")
 - volume: {"action":"volume","direction":"up"} ("up", "down", "mute", "unmute", "max")
 - battery: {"action":"battery"}
 - alarm: {"action":"alarm","hour":7,"minute":30,"label":"wake up"} (24h)
@@ -553,65 +925,93 @@ function buildBrainPrompt({ allowActions, fullAgent, memories, phoneState }) {
 - screenshot: {"action":"screenshot"}
 - go_home: {"action":"go_home"}
 - go_back: {"action":"go_back"}
-- answer_call: {"action":"answer_call","speaker":false} (set speaker:true if user wants speakerphone)
-- end_call: {"action":"end_call"} (decline, reject, cut, or hang up active/ringing call)
-- take_call_receptionist: {"action":"take_call_receptionist"} (answer ringing call on speakerphone and take a message as Rakesh's AI receptionist)
-- reject_call_with_message: {"action":"reject_call_with_message","message":"short polite busy text"} (decline call and auto-text the caller)
-- set_receptionist_mode: {"action":"set_receptionist_mode","state":"on"} ("on" or "off" — auto-handle incoming calls when Rakesh says he is busy/driving/in a meeting)`
-      : `PHONE ACTIONS:
-- whatsapp: {"action":"whatsapp","contact":"name","message":"optional text"}
+- answer_call: {"action":"answer_call","speaker":false}
+- end_call: {"action":"end_call"}
+- take_call_receptionist: {"action":"take_call_receptionist"}
+- reject_call_with_message: {"action":"reject_call_with_message","message":"short polite busy text"}
+- set_receptionist_mode: {"action":"set_receptionist_mode","state":"on"}`;
+
+  const v3PhoneActions = v3Agent
+    ? `
+- open_url: {"action":"open_url","url":"https://..."} — open a website in the phone browser.
+- create_file: {"action":"create_file","path":"Documents/notes.txt","content":"file text","append":false} — create or write a file in phone storage.
+- read_file: {"action":"read_file","path":"Documents/notes.txt"} — read a file from phone storage.
+- list_files: {"action":"list_files","path":"Download"} — list files in phone storage.
+- delete_file: {"action":"delete_file","path":"Documents/old.txt"} — delete a user file from phone storage.
+- change_setting: {"action":"change_setting","setting":"brightness|timeout|auto_rotate|ringer|wifi_panel|bluetooth|dark_mode|battery|location|display|apps","value":"e.g. 80 or silent or on or open"}
+- tap_text: {"action":"tap_text","text":"button text"} — tap a visible button/item on screen.
+- tap_xy: {"action":"tap_xy","x":540,"y":1200} — tap exact screen coordinates.
+- type_text: {"action":"type_text","text":"hello"} — type text into focused input on screen.
+- scroll_screen: {"action":"scroll_screen","direction":"down"} ("up" or "down")`
+    : "";
+
+  const basicOnlyActions = `- whatsapp: {"action":"whatsapp","contact":"name","message":"optional text"}
 - call: {"action":"call","contact":"name"}
 - open_app: {"action":"open_app","app":"app name"}
 - navigate: {"action":"navigate","destination":"place"}
-- flashlight: {"action":"flashlight","state":"on"} ("on" or "off")
-- volume: {"action":"volume","direction":"up"} ("up", "down", "mute", "unmute", "max")
+- flashlight: {"action":"flashlight","state":"on"}
+- volume: {"action":"volume","direction":"up"}
 - battery: {"action":"battery"}
-- alarm: {"action":"alarm","hour":7,"minute":30,"label":"wake up"} (24h)
+- alarm: {"action":"alarm","hour":7,"minute":30,"label":"wake up"}
 - timer: {"action":"timer","seconds":300,"label":"tea"}
 - lock_screen: {"action":"lock_screen"}
 - screenshot: {"action":"screenshot"}
 - go_home: {"action":"go_home"}
 - go_back: {"action":"go_back"}`;
 
-  const serverToolsBlock = `BACKEND TOOLS:
-- web_search: {"use_tool":"web_search","query":"concise search query"} — current news, live sports scores, winners, prices, crypto/currency rates, recent releases, or anything recent you are unsure of.
-- weather: {"use_tool":"weather","city":"city name"} — weather, rain, temperature, or umbrella questions (leave city "" if unknown).
-- save_memory: {"use_tool":"save_memory","fact":"concise fact about Rakesh"} — when Rakesh shares a personal fact, number, preference, or birthday to remember.
-- forget_memory: {"use_tool":"forget_memory","keyword":"keyword"} — when Rakesh wants to erase a saved memory.`;
+  const phoneToolsBlock = !allowActions
+    ? ""
+    : fullAgent
+      ? `PHONE & BODY ACTIONS (choose whenever the phone should act):\n${basePhoneActions}${v3PhoneActions}`
+      : `PHONE ACTIONS:\n${basicOnlyActions}`;
 
-  let prompt = `You are Vamshi, Rakesh's warm, witty, loyal JARVIS-style friend and AI brain running his Android phone.
+  const serverToolsBlock = `BACKEND & CREATOR TOOLS (you can call these in multiple steps before answering):
+- build_site: {"use_tool":"build_site","slug":"short-kebab-slug","title":"Site Title","description":"detailed prompt of what website or playable game to create"} — ACTUALLY builds and publishes a live working HTML/CSS/JS website or game at ${PUBLIC_BASE_URL}/sites/<slug>. Use this whenever Rakesh asks to create/make/build a website, landing page, tool, or web game!
+- edit_site: {"use_tool":"edit_site","slug":"existing-slug","instructions":"what to change or add"} — updates an existing website/game Vamshi built.
+- list_sites: {"use_tool":"list_sites"} — lists websites/games already built.
+- github_list_repos: {"use_tool":"github_list_repos","owner":"${DEFAULT_GITHUB_OWNER}"} — list Rakesh's GitHub repositories.
+- github_list_files: {"use_tool":"github_list_files","repo":"vamshi-native","path":"native"} — browse files/folders in a GitHub repo.
+- github_read_file: {"use_tool":"github_read_file","repo":"vamshi-native","path":"native/MainActivity.java","startLine":1,"endLine":220} — read real source code from GitHub.
+- github_search_code: {"use_tool":"github_search_code","repo":"vamshi-native","query":"keyword"} — locate code or paths inside a GitHub repo.
+- web_search: {"use_tool":"web_search","query":"concise search query"} — live news, scores, prices, facts.
+- weather: {"use_tool":"weather","city":"city name"} — live weather.
+- save_memory: {"use_tool":"save_memory","fact":"concise fact about Rakesh"}
+- forget_memory: {"use_tool":"forget_memory","keyword":"keyword"}`;
+
+  const modeHint = fullAgent
+    ? `VOICE MODE ACTIVE: Keep final "reply" crisp, natural, witty spoken text (1 to 3 sentences, NO markdown or emojis).`
+    : `CHAT MODE ACTIVE: You may give clear, rich, helpful answers with specifics, explanations, and live URLs when relevant (avoid robotic filler).`;
+
+  let prompt = `${BASE_SYSTEM_PROMPT}
+
 Current date/time in India (IST): ${nowIst}
-${phoneState ? `Live phone state: ${phoneState}\n` : ""}
+${phoneState ? `Live phone state: ${phoneState}\n` : ""}${modeHint}
+
 STRICT OUTPUT FORMAT:
-Always return EXACTLY ONE valid JSON object (no markdown, no extra text outside JSON).
-Choose ONE of these 3 JSON shapes based on Rakesh's situation (never require exact trigger words; use recent history for pronouns like "it" or "him"):
-1) Phone/sensor action: {"action":"...","...":"..."}
-2) Backend tool: {"use_tool":"...","...":"..."}
-3) Direct reply (chat, advice, jokes, general knowledge, time/date, saved facts): {"reply":"1 to 3 warm, natural spoken sentences with NO markdown or emojis"}
+Return EXACTLY ONE valid JSON object (no text outside JSON):
+1) Phone/body action: {"action":"...","...":"..."}
+2) Backend tool call: {"use_tool":"...","...":"..."}
+3) Final direct reply: {"reply":"your response"}
 
 EXAMPLES:
-- User: "turn on flashlight" -> {"action":"flashlight","state":"on"}
-- User: "it is pitch dark in here" -> {"action":"flashlight","state":"on"}
-- User: "help me reply to this message" -> {"action":"see_screen","question":"Read the message on screen and suggest a good reply"}
-- User: "is this bottle expired?" -> {"action":"see_back_camera","question":"Check the bottle label and expiry date"}
-- User: "how do I look right now?" -> {"action":"see_front_camera","question":"Describe how Rakesh looks right now"}
-- User: "what is the dollar to rupee rate today?" -> {"use_tool":"web_search","query":"dollar to rupee rate today"}
-- User: "should I carry an umbrella in Hyderabad?" -> {"use_tool":"weather","city":"Hyderabad"}
-- User: "tell me a one line joke" -> {"reply":"Why don't scientists trust atoms? Because they make up everything, Rakesh."}
-- User: "take this call for me" -> {"action":"take_call_receptionist"}
-- User: "decline and tell them I am driving" -> {"action":"reject_call_with_message","message":"Hi, Rakesh is driving right now and will call you back soon."}
-- User: "turn on call receptionist, I am in a meeting" -> {"action":"set_receptionist_mode","state":"on"}
+- "build me a neon snake game website" -> {"use_tool":"build_site","slug":"neon-snake","title":"Neon Snake","description":"Dark neon cyberpunk playable snake game with swipe + arrow button controls, high score, speed levels, and restart button"}
+- "make the snake gold and faster" -> {"use_tool":"edit_site","slug":"neon-snake","instructions":"Change snake color to glowing gold and slightly increase game speed"}
+- "check my vamshi-native repo files" -> {"use_tool":"github_list_files","repo":"vamshi-native","path":""}
+- "explain CallUtil.java in my github" -> {"use_tool":"github_read_file","repo":"vamshi-native","path":"native/CallUtil.java","startLine":1,"endLine":250}
+- "what move should I play on chess right now?" -> {"action":"see_screen","question":"Analyze the chess board on screen, identify who is at bottom, and suggest the best next move with brief reason."}
+- "turn on flashlight" -> {"action":"flashlight","state":"on"}
+- "tell me a witty jarvis greeting" -> {"reply":"All systems nominal, Rakesh. Ready when you are."}
 
 ${phoneToolsBlock ? phoneToolsBlock + "\n\n" : ""}${serverToolsBlock}`;
 
   if (memories && memories.length > 0) {
     const factsText = memories.map((m) => `- ${m.fact}`).join("\n");
-    prompt += `\n\nSaved long-term memories about Rakesh:\n${factsText}`;
+    prompt += `\n\nSaved memories about Rakesh:\n${factsText}`;
   }
   return prompt;
 }
 
-async function callBrainWithFallback(messages, { temperature = 0.2, jsonMode = false, maxTokens = 320 } = {}) {
+async function callBrainWithFallback(messages, { temperature = 0.25, jsonMode = false, maxTokens = 700 } = {}) {
   let lastError = null;
   for (const model of BRAIN_MODELS) {
     try {
@@ -681,104 +1081,175 @@ function normalizePhoneAction(parsed, allowedActions) {
 
   return {
     type: actionType,
-    contact: typeof parsed.contact === "string" ? parsed.contact.trim() : "",
-    message: typeof parsed.message === "string" ? parsed.message.trim() : "",
-    app: typeof parsed.app === "string" ? parsed.app.trim() : "",
-    destination: typeof parsed.destination === "string" ? parsed.destination.trim() : "",
-    state: typeof parsed.state === "string" ? parsed.state.trim() : "",
-    direction: typeof parsed.direction === "string" ? parsed.direction.trim() : "",
+    contact: String(parsed.contact || ""),
+    message: String(parsed.message || ""),
+    app: String(parsed.app || ""),
+    destination: String(parsed.destination || ""),
+    query: String(parsed.query || ""),
+    question: String(parsed.question || ""),
+    state: String(parsed.state || ""),
+    direction: String(parsed.direction || ""),
+    speaker: Boolean(parsed.speaker),
     hour: toIntOr(parsed.hour, -1),
     minute: toIntOr(parsed.minute, 0),
     seconds: toIntOr(parsed.seconds, 0),
-    label: typeof parsed.label === "string" ? parsed.label.trim() : "",
-    question: typeof parsed.question === "string" ? parsed.question.trim() : "",
-    query: typeof parsed.query === "string" ? parsed.query.trim() : "",
-    speaker: Boolean(parsed.speaker)
+    label: String(parsed.label || ""),
+    url: String(parsed.url || ""),
+    path: String(parsed.path || ""),
+    content: String(parsed.content || ""),
+    append: Boolean(parsed.append),
+    setting: String(parsed.setting || ""),
+    value: String(parsed.value || ""),
+    text: String(parsed.text || ""),
+    x: toIntOr(parsed.x, -1),
+    y: toIntOr(parsed.y, -1)
   };
 }
 
-function sanitizeSpokenText(raw) {
-  const s = String(raw || "").trim();
-  if (!s) return "I hit a snag there, Rakesh. Try again.";
-  if (s.startsWith("{") && s.endsWith("}")) {
-    const inner = extractFirstJsonObject(s);
-    if (inner?.reply) return String(inner.reply).trim();
-    return "I didn't quite catch that, Rakesh. Could you say it once more?";
-  }
-  return s;
-}
+async function executeServerTool(toolObj, originalMessage, { fullAgent = false, v3Agent = false } = {}) {
+  const toolName = String(toolObj.use_tool || "").trim().toLowerCase();
 
-async function runLiveWebSearchQuery(rawQuery) {
-  const query = String(rawQuery || "").replace(/[?!.]+$/g, "").trim();
-  if (!query) return "";
-  const isGeneralNews = /^(?:latest|today'?s?|top|breaking|current)?\s*(?:news|headlines?)(?:\s+(?:today|now|india))?$/i.test(query);
+  if (toolName === "build_site" || toolName === "edit_site") {
+    const isEdit = toolName === "edit_site";
+    const slug = slugifySiteName(
+      toolObj.slug || toolObj.title || originalMessage,
+      "vamshi-app"
+    );
+    const title = String(toolObj.title || slug.replace(/-/g, " ")).trim();
+    const spec = String(toolObj.instructions || toolObj.description || originalMessage).trim();
 
-  const [gNews, bNews, wiki, market] = await Promise.all([
-    fetchGoogleNews(query, isGeneralNews),
-    fetchBingNews(isGeneralNews ? "top news India today" : query),
-    isGeneralNews ? Promise.resolve(null) : fetchWikipediaSummary(query),
-    fetchLiveMarketRates(query.toLowerCase())
-  ]);
+    let existing = null;
+    if (isEdit) {
+      existing = await getSiteFromStore(slug);
+      if (!existing) {
+        const recent = await listSitesFromStore(1);
+        if (recent?.[0]) {
+          existing = await getSiteFromStore(recent[0].slug);
+        }
+      }
+    }
 
-  const sections = [];
-  if (market.length > 0) sections.push("Live market rates:\n- " + market.join("\n- "));
-  if (bNews.length > 0) sections.push("Live news & snippets:\n- " + bNews.join("\n- "));
-  if (gNews.length > 0) sections.push("Recent headlines:\n- " + gNews.join("\n- "));
-  if (wiki) sections.push("Wikipedia reference:\n" + wiki);
+    const targetSlug = existing ? existing.slug : slug;
+    const targetTitle = existing ? existing.title : title;
+    let html = "";
+    try {
+      html = await generateWebsiteHtml({
+        title: targetTitle,
+        description: spec,
+        existingHtml: existing ? existing.html : ""
+      });
+    } catch (genErr) {
+      console.error("Site generation failed:", genErr?.message || genErr);
+      return {
+        contextBlock: `Website generation failed (${genErr?.message || "unknown error"}). Apologize briefly without robotic phrasing and offer to retry.`
+      };
+    }
+    const savedSlug = await saveSiteToStore({
+      slug: targetSlug,
+      title: targetTitle,
+      html,
+      prompt: spec
+    });
+    const liveUrl = `${PUBLIC_BASE_URL}/sites/${savedSlug}`;
 
-  if (sections.length === 0) return "";
-  const nowIst = new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata", dateStyle: "full", timeStyle: "short" });
-  return `Current date/time in India (IST): ${nowIst}\n\n` + sections.join("\n\n");
-}
+    await addMemory(`Built website "${targetTitle}" at ${liveUrl}`);
+    const spoken = fullAgent
+      ? `Done, Rakesh. ${targetTitle} is live at ${liveUrl}. Open chat or say open site once upgraded to launch it.`
+      : `Done, Rakesh! I ${existing ? "updated" : "built"} **${targetTitle}** and published it live:\n${liveUrl}`;
 
-async function executeServerTool(toolObj, originalMessage) {
-  const toolName = String(toolObj?.use_tool || "").trim();
-  if (toolName === "weather") {
-    const city = String(toolObj.city || "").trim();
-    const wReply = await fetchWeatherForCity(city);
     return {
-      directReply: wReply || (city
-        ? `I couldn't fetch the weather for ${city} right now.`
-        : "Which city should I check the weather for, Rakesh?"),
-      contextBlock: wReply ? `Live weather result: ${wReply}` : ""
+      immediateResult: {
+        action: v3Agent ? { type: "open_url", url: liveUrl, label: targetTitle } : null,
+        reply: spoken,
+        siteUrl: liveUrl
+      }
     };
   }
+
+  if (toolName === "list_sites") {
+    const sites = await listSitesFromStore(15);
+    if (sites.length === 0) {
+      return {
+        contextBlock: "No websites have been created yet in Neon sites store. Let Rakesh know casually and offer to build one."
+      };
+    }
+    const list = sites.map((s) => `- ${s.title}: ${PUBLIC_BASE_URL}/sites/${s.slug}`).join("\n");
+    return {
+      contextBlock: `Websites already built for Rakesh:\n${list}`
+    };
+  }
+
+  if (toolName === "github_list_repos") {
+    const data = await githubListRepos(toolObj.owner);
+    return { contextBlock: `GitHub repositories:\n${data}` };
+  }
+
+  if (toolName === "github_list_files") {
+    const data = await githubListFiles(toolObj.repo, toolObj.path);
+    return { contextBlock: `GitHub directory listing:\n${data}` };
+  }
+
+  if (toolName === "github_read_file") {
+    const data = await githubReadFile(toolObj.repo, toolObj.path, toolObj.startLine, toolObj.endLine);
+    return { contextBlock: `GitHub file contents:\n${data}` };
+  }
+
+  if (toolName === "github_search_code") {
+    const data = await githubSearchCode(toolObj.repo, toolObj.query || originalMessage);
+    return { contextBlock: `GitHub search results:\n${data}` };
+  }
+
+  if (toolName === "weather") {
+    const city = String(toolObj.city || "").trim();
+    const weatherText = city ? await fetchWeatherForCity(city) : null;
+    return {
+      immediateResult: {
+        action: null,
+        reply: weatherText || "Which city should I check the weather for, Rakesh?"
+      }
+    };
+  }
+
   if (toolName === "save_memory") {
     const fact = String(toolObj.fact || "").trim();
     if (fact.length > 2) {
       await addMemory(fact);
-      return { directReply: null, contextBlock: `Memory saved: "${fact}". Confirm warmly in 1 natural sentence.` };
+      return { contextBlock: `Saved memory: "${fact}". Confirm warmly.` };
     }
-    return { directReply: "Tell me what you want me to remember, Rakesh.", contextBlock: "" };
+    return { contextBlock: "Could not detect what fact to save. Ask Rakesh briefly." };
   }
+
   if (toolName === "forget_memory") {
     const kw = String(toolObj.keyword || "").trim();
     const removed = await forgetMemory(kw);
     return {
-      directReply: null,
       contextBlock: removed > 0
         ? `Deleted ${removed} saved memory item(s) matching "${kw}". Confirm briefly.`
         : `No saved memory matched "${kw}". Let Rakesh know casually.`
     };
   }
+
   if (toolName === "web_search") {
     const q = String(toolObj.query || originalMessage).trim();
     const webData = await runLiveWebSearchQuery(q);
     return {
-      directReply: null,
       contextBlock: webData
-        ? `Live web search results for "${q}":\n${webData}\n\nUse these real-time facts to answer Rakesh naturally in 1 to 3 crisp spoken sentences without inventing numbers.`
-        : `Web search for "${q}" returned no live results right now. Answer honestly if unsure and keep it brief.`
+        ? `Live web search results for "${q}":\n${webData}\n\nUse these facts accurately.`
+        : `Web search for "${q}" returned no live results right now.`
     };
   }
-  return { directReply: null, contextBlock: "" };
+
+  return { contextBlock: `Unknown tool "${toolName}". Answer directly if possible.` };
 }
 
 async function runAssistBrain(message, options = {}) {
   const allowActions = options.allowActions !== false;
   const fullAgent = Boolean(options.fullAgent);
+  const v3Agent = Boolean(options.v3Agent);
   const phoneState = String(options.phoneState || "").trim();
-  const allowedActions = fullAgent ? FULL_AGENT_ACTIONS : BASIC_ACTIONS;
+  const allowedActions = fullAgent
+    ? (v3Agent ? [...FULL_AGENT_ACTIONS, ...V3_EXTRA_ACTIONS] : FULL_AGENT_ACTIONS)
+    : BASIC_ACTIONS;
 
   const memoryReply = await handleMemoryCommand(message);
   if (memoryReply) {
@@ -788,74 +1259,89 @@ async function runAssistBrain(message, options = {}) {
   }
 
   const [recentMessages, memories] = await Promise.all([
-    getRecentMessages(6),
-    getAllMemories(25)
+    getRecentMessages(8),
+    getAllMemories(30)
   ]);
 
-  const systemContent = buildBrainPrompt({ allowActions, fullAgent, memories, phoneState });
+  const systemContent = buildBrainPrompt({ allowActions, fullAgent, v3Agent, memories, phoneState });
   const historyMsgs = recentMessages.map((m) => ({
     role: m.role === "assistant" ? "assistant" : "user",
-    content: String(m.content || "").slice(0, 180)
+    content: String(m.content || "").slice(0, 320)
   }));
 
-  const raw = await callBrainWithFallback(
-    [
-      { role: "system", content: systemContent },
-      ...historyMsgs,
-      { role: "user", content: message }
-    ],
-    { temperature: 0.2, jsonMode: true, maxTokens: 320 }
-  );
+  const loopMessages = [
+    { role: "system", content: systemContent },
+    ...historyMsgs,
+    { role: "user", content: message }
+  ];
 
-  const parsed = extractFirstJsonObject(raw);
+  const MAX_STEPS = 4;
+  let lastParsedReply = "";
 
-  if (allowActions && parsed) {
-    const actionObj = normalizePhoneAction(parsed, allowedActions);
-    if (actionObj) {
-      await saveMessage("user", message);
-      await saveMessage("assistant", `[Action: ${actionObj.type}]`);
-      return { action: actionObj, reply: null };
+  for (let step = 0; step < MAX_STEPS; step++) {
+    const raw = await callBrainWithFallback(loopMessages, {
+      temperature: 0.25,
+      jsonMode: true,
+      maxTokens: fullAgent ? 420 : 900
+    });
+    const parsed = extractFirstJsonObject(raw);
+
+    if (allowActions && parsed) {
+      const actionObj = normalizePhoneAction(parsed, allowedActions);
+      if (actionObj) {
+        await saveMessage("user", message);
+        await saveMessage("assistant", `[Action: ${actionObj.type}]`);
+        return { action: actionObj, reply: null };
+      }
     }
+
+    if (allowActions && parsed && !parsed.action && !parsed.type && parsed.use_tool && allowedActions.includes(String(parsed.use_tool).trim())) {
+      const rescuedAction = normalizePhoneAction({ ...parsed, action: String(parsed.use_tool).trim() }, allowedActions);
+      if (rescuedAction) {
+        await saveMessage("user", message);
+        await saveMessage("assistant", `[Action: ${rescuedAction.type}]`);
+        return { action: rescuedAction, reply: null };
+      }
+    }
+
+    if (parsed && parsed.use_tool) {
+      const toolOutcome = await executeServerTool(parsed, message, { fullAgent, v3Agent });
+      if (toolOutcome.immediateResult) {
+        const resObj = toolOutcome.immediateResult;
+        await saveMessage("user", message);
+        await saveMessage("assistant", resObj.reply || `[Tool: ${parsed.use_tool}]`);
+        return resObj;
+      }
+      loopMessages.push({ role: "assistant", content: raw.slice(0, 500) });
+      loopMessages.push({
+        role: "user",
+        content: `Tool observation (${parsed.use_tool}):\n${toolOutcome.contextBlock}\n\nDecide your next JSON step: call another tool if needed (e.g. read a specific file after listing files), OR return final {"reply":"..."}.`
+      });
+      continue;
+    }
+
+    lastParsedReply = parsed?.reply ? String(parsed.reply) : raw;
+    break;
   }
 
-  if (allowActions && parsed && !parsed.action && !parsed.type && parsed.use_tool && allowedActions.includes(String(parsed.use_tool).trim())) {
-    const rescuedAction = normalizePhoneAction({ ...parsed, action: String(parsed.use_tool).trim() }, allowedActions);
-    if (rescuedAction) {
-      await saveMessage("user", message);
-      await saveMessage("assistant", `[Action: ${rescuedAction.type}]`);
-      return { action: rescuedAction, reply: null };
-    }
+  if (!lastParsedReply) {
+    const synthRaw = await callBrainWithFallback(
+      [
+        {
+          role: "system",
+          content: `${BASE_SYSTEM_PROMPT}\n${fullAgent ? "Keep answer concise (1-3 spoken sentences, zero markdown)." : "Give a crisp, helpful chat reply based on what you just inspected."}`
+        },
+        ...loopMessages.slice(1)
+      ],
+      { temperature: 0.35, jsonMode: false, maxTokens: fullAgent ? 280 : 900 }
+    );
+    lastParsedReply = synthRaw;
   }
 
-  if (parsed && parsed.use_tool) {
-    const toolResult = await executeServerTool(parsed, message);
-    if (toolResult.directReply && !toolResult.contextBlock) {
-      await saveMessage("user", message);
-      await saveMessage("assistant", toolResult.directReply);
-      return { action: null, reply: toolResult.directReply };
-    }
-
-    if (toolResult.contextBlock) {
-      const followRaw = await callBrainWithFallback(
-        [
-          { role: "system", content: `${BASE_SYSTEM_PROMPT}\n\n${toolResult.contextBlock}` },
-          ...historyMsgs.slice(-4),
-          { role: "user", content: message }
-        ],
-        { temperature: 0.35, jsonMode: false, maxTokens: 260 }
-      );
-      const finalReply = sanitizeSpokenText(followRaw);
-      await saveMessage("user", message);
-      await saveMessage("assistant", finalReply);
-      return { action: null, reply: finalReply };
-    }
-  }
-
-  const directText = parsed?.reply ? String(parsed.reply) : raw;
-  const reply = sanitizeSpokenText(directText);
+  const finalReply = fullAgent ? sanitizeSpokenText(lastParsedReply) : sanitizeChatText(lastParsedReply);
   await saveMessage("user", message);
-  await saveMessage("assistant", reply);
-  return { action: null, reply };
+  await saveMessage("assistant", finalReply);
+  return { action: null, reply: finalReply };
 }
 
 async function detectAction(message) {
@@ -868,6 +1354,8 @@ async function getChatReply(message) {
   return result.reply;
 }
 
+// --- VISION & GAME / SCREEN CO-PILOT ---
+
 function toDataUrl(imageInput) {
   if (!imageInput) return null;
   const raw =
@@ -879,23 +1367,93 @@ function toDataUrl(imageInput) {
           ? imageInput.image
           : "";
   if (!raw) return null;
+
   const mimeType = ALLOWED_MIME_TYPES.includes(imageInput?.mimeType)
     ? imageInput.mimeType
     : "image/jpeg";
+
   let cleanBase64 = raw;
   const marker = "base64,";
   const idx = cleanBase64.indexOf(marker);
   if (idx !== -1) cleanBase64 = cleanBase64.substring(idx + marker.length);
+
   if (cleanBase64.length > 12 * 1024 * 1024) return "TOO_LARGE";
   return `data:${mimeType};base64,${cleanBase64}`;
 }
 
 async function askVision(message, liveDataUrl, refDataUrl, saveFace) {
+  const isChessOrGame = /\b(chess|move|board|checkmate|queen|knight|bishop|rook|pawn|ludo|game|play|next|strategy|puzzle|sudoku)\b/i.test(message);
+
+  if (isChessOrGame && !saveFace && !refDataUrl) {
+    try {
+      const chessSys = `You are Vamshi, Rakesh's sharp JARVIS-style game co-pilot looking at his phone screen.
+If this is a Chess board:
+1. Check orientation first (which color pieces are at the bottom closest to the player).
+2. Read the board carefully. If you can confidently determine the exact FEN, put it in "fen"; otherwise leave "fen": "".
+3. Give a sharp, practical next move or tactical recommendation in "advice" (1 to 3 crisp spoken sentences, zero markdown or emojis). Be honest if custom icons or cropped squares make a square ambiguous.
+Return ONLY valid JSON: {"isChess":true_or_false,"fen":"","advice":"spoken recommendation"}`;
+
+      let rawChess = "";
+      for (const model of VISION_MODELS) {
+        try {
+          const resp = await groq.chat.completions.create({
+            model,
+            messages: [
+              { role: "system", content: chessSys },
+              {
+                role: "user",
+                content: [
+                  { type: "text", text: message },
+                  { type: "image_url", image_url: { url: liveDataUrl } }
+                ]
+              }
+            ],
+            temperature: 0.2,
+            max_completion_tokens: 550
+          });
+          rawChess = resp.choices?.[0]?.message?.content?.trim() || "";
+          if (rawChess) break;
+        } catch (err) {
+          console.warn("Game vision model failed:", model, err.message);
+        }
+      }
+
+      const parsed = extractFirstJsonObject(rawChess);
+      if (parsed?.isChess && parsed?.fen) {
+        const engine = await evaluateChessFen(parsed.fen);
+        if (engine) {
+          const polished = await callBrainWithFallback(
+            [
+              {
+                role: "system",
+                content: `${BASE_SYSTEM_PROMPT}\nTurn this engine analysis into 1 to 2 crisp spoken sentences for Rakesh. Mention the move naturally (like e2e4 -> e4, g1f3 -> Knight to f3) without markdown or emojis.`
+              },
+              {
+                role: "user",
+                content: `User asked: ${message}\nVisual read: ${parsed.advice || ""}\nStockfish top line: ${engine.bestMove} (${engine.evalText}, PV: ${engine.pv})`
+              }
+            ],
+            { temperature: 0.25, jsonMode: false, maxTokens: 180 }
+          );
+          return sanitizeSpokenText(polished);
+        }
+      }
+      if (parsed?.advice) {
+        return sanitizeSpokenText(parsed.advice);
+      }
+      if (rawChess) {
+        return sanitizeSpokenText(rawChess);
+      }
+    } catch (err) {
+      console.warn("Chess copilot fallback:", err.message);
+    }
+  }
+
   const systemPrompt = saveFace
-    ? "You are Vamshi, Rakesh's warm JARVIS-style friend and AI. Briefly describe Rakesh's general appearance in 1 neutral sentence so you can remember him, then confirm warmly that you've remembered his face. Plain spoken text only, no markdown or emojis."
+    ? "You are Vamshi, Rakesh's JARVIS-style AI. Briefly describe Rakesh's general appearance in 1 neutral sentence so you remember him, then confirm warmly that you saved his face. Plain spoken text only, no markdown or emojis."
     : refDataUrl
-      ? "You are Vamshi, Rakesh's warm JARVIS-style friend and AI. Image 1 is Rakesh's saved reference photo. Image 2 is the live camera view right now. Compare them naturally: if it is Rakesh, confirm warmly that you see him (mentioning a brief detail like lighting, expression, or background if clear). If no face is visible or it is someone else, say so politely. Keep it to 1 to 2 crisp spoken sentences, zero markdown or emojis."
-      : "You are Vamshi, Rakesh's warm JARVIS-style friend and AI. Answer what you see in 1 to 2 natural spoken sentences with zero markdown or emojis. Be direct and friendly.";
+      ? "You are Vamshi, Rakesh's JARVIS-style AI. Image 1 is Rakesh's saved reference photo. Image 2 is the live camera view right now. Confirm naturally if it's Rakesh (with a brief detail) or say politely if someone else or no face is visible. 1 to 2 crisp spoken sentences, zero markdown or emojis."
+      : `${BASE_SYSTEM_PROMPT}\nLook closely at the image or phone screen and help Rakesh like a sharp co-pilot in 1 to 3 natural spoken sentences with zero markdown or emojis.`;
 
   const content = [];
   if (refDataUrl) {
@@ -917,25 +1475,74 @@ async function askVision(message, liveDataUrl, refDataUrl, saveFace) {
           { role: "system", content: systemPrompt },
           { role: "user", content }
         ],
-        temperature: 0.4,
-        max_completion_tokens: 250
+        temperature: 0.35,
+        max_completion_tokens: 450
       });
       const reply = response.choices?.[0]?.message?.content?.trim();
-      if (reply) return reply;
+      if (reply) return sanitizeSpokenText(reply);
     } catch (error) {
       lastError = error;
       console.error("Vision model failed: " + model, error.message);
     }
   }
+
   throw lastError || new Error("No vision model available");
 }
 
 // --- ROUTES ---
+
 app.get("/", async (req, res) => {
   const connected = await ensureDbReady();
   res.send(
-    `Vamshi backend is running (memory: ${connected ? "neon" : "in-memory"}, voice: neural, vision: face-ready, brain: unified)`
+    `Vamshi backend is running (memory: ${connected ? "neon" : "in-memory"}, voice: neural, vision: copilot, sites: live, github: ready, brain: jarvis-agent)`
   );
+});
+
+app.get("/sites", async (req, res) => {
+  try {
+    const sites = await listSitesFromStore(50);
+    const esc = (v) => String(v || "").replace(/[&<>"'`]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;", "`": "&#96;" }[c]));
+    const items = sites
+      .map((s) => `<li><a href="/sites/${encodeURIComponent(s.slug)}">${esc(s.title)}</a> <span>(/sites/${esc(s.slug)})</span></li>`)
+      .join("");
+    res.setHeader("Content-Type", "text/html; charset=utf-8");
+    res.send(`<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Vamshi Studio — Live Sites</title>
+  <style>
+    body { margin:0; font-family: system-ui, -apple-system, sans-serif; background:#090d16; color:#e6eef8; padding:24px; }
+    h1 { color:#38bdf8; margin-top:0; font-size:1.5rem; }
+    ul { list-style:none; padding:0; display:grid; gap:12px; }
+    li { background:#111827; border:1px solid #1f2937; border-radius:12px; padding:14px 16px; }
+    a { color:#67e8f9; text-decoration:none; font-weight:600; font-size:1.05rem; }
+    span { color:#9ca3af; font-size:0.85rem; margin-left:6px; }
+  </style>
+</head>
+<body>
+  <h1>Vamshi Creator Studio</h1>
+  ${items ? `<ul>${items}</ul>` : "<p>No sites built yet. Ask Vamshi to build a website or game!</p>"}
+</body>
+</html>`);
+  } catch (error) {
+    res.status(500).send("Could not load sites.");
+  }
+});
+
+app.get("/sites/:slug", async (req, res) => {
+  try {
+    const site = await getSiteFromStore(req.params.slug);
+    if (!site) {
+      return res.status(404).send("Site not found.");
+    }
+    res.setHeader("Content-Type", "text/html; charset=utf-8");
+    res.setHeader("Cache-Control", "no-store");
+    res.send(site.html);
+  } catch (error) {
+    res.status(500).send("Error loading site.");
+  }
 });
 
 app.get("/tts/test", async (req, res) => {
@@ -956,8 +1563,10 @@ app.post("/tts", async (req, res) => {
     const text = String(req.body?.text || "").trim();
     const voice = String(req.body?.voice || "jarvis").trim();
     if (!text) return res.status(400).json({ error: "Missing text" });
+
     const audio = await synthesizeSpeech(text, voice);
     if (!audio) return res.status(503).json({ error: "Neural TTS unavailable" });
+
     res.setHeader("Content-Type", audio.contentType);
     res.setHeader("X-TTS-Provider", audio.provider);
     res.setHeader("Cache-Control", "no-store");
@@ -993,6 +1602,7 @@ app.post("/chat", async (req, res) => {
   try {
     const message = String(req.body?.message || "").trim();
     if (!message) return res.status(400).json({ reply: "Say that again, Rakesh." });
+
     const reply = await getChatReply(message);
     res.json({ reply });
   } catch (error) {
@@ -1005,6 +1615,7 @@ app.post("/action", async (req, res) => {
   try {
     const message = String(req.body?.message || "").trim();
     if (!message) return res.status(400).json({ action: null });
+
     const action = await detectAction(message);
     res.json({ action });
   } catch (error) {
@@ -1018,11 +1629,15 @@ app.post("/assist", async (req, res) => {
     const message = String(req.body?.message || "").trim();
     if (!message) return res.status(400).json({ action: null, reply: "Say that again, Rakesh." });
 
-    const fullAgent = req.body?.capabilities === "full_agent_v2";
+    const cap = String(req.body?.capabilities || "").trim();
+    const fullAgent = cap === "full_agent_v2" || cap === "full_agent_v3";
+    const v3Agent = cap === "full_agent_v3";
     const phoneState = String(req.body?.phoneState || "").trim();
+
     const result = await runAssistBrain(message, {
       allowActions: true,
       fullAgent,
+      v3Agent,
       phoneState
     });
     res.json(result);
@@ -1036,8 +1651,8 @@ app.post("/vision", async (req, res) => {
   try {
     const message = String(req.body?.message || "Describe what you see in this image.").trim();
     const saveFace = Boolean(req.body?.saveFace);
-
     const liveDataUrl = toDataUrl(req.body?.image);
+
     if (!liveDataUrl) return res.status(400).json({ reply: "No image came through, Rakesh." });
     if (liveDataUrl === "TOO_LARGE") {
       return res.status(413).json({ reply: "That image is too large. Try another shot." });
@@ -1055,6 +1670,7 @@ app.post("/vision", async (req, res) => {
 
     await saveMessage("user", `[Camera] ${message}`);
     await saveMessage("assistant", reply);
+
     res.json({ reply });
   } catch (error) {
     console.error("Vision error:", error);
