@@ -12,7 +12,7 @@ const app = express();
 app.use(cors());
 app.use(express.json({ limit: "20mb" }));
 
-const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
+const groq = new Groq({ apiKey: process.env.GROQ_API_KEY, maxRetries: 0, timeout: 15000 });
 
 const PUBLIC_BASE_URL = (
   process.env.RENDER_EXTERNAL_URL || "https://vamshi-backend-y6ja.onrender.com"
@@ -429,69 +429,81 @@ function resolveGithubRepo(repoInput) {
 }
 
 async function githubListRepos(ownerInput) {
-  const owner = String(ownerInput || DEFAULT_GITHUB_OWNER).trim();
-  const headers = getGithubHeaders();
-  const url =
-    process.env.GITHUB_TOKEN && owner.toLowerCase() === DEFAULT_GITHUB_OWNER.toLowerCase()
-      ? "https://api.github.com/user/repos?sort=updated&per_page=20"
-      : `https://api.github.com/users/${encodeURIComponent(owner)}/repos?sort=updated&per_page=20`;
-  const res = await fetch(url, { headers, signal: AbortSignal.timeout(7000) });
-  if (!res.ok) return `GitHub API returned ${res.status} listing repos for ${owner}.`;
-  const repos = await res.json();
-  if (!Array.isArray(repos) || repos.length === 0) return `No repositories found for ${owner}.`;
-  return repos
-    .slice(0, 15)
-    .map((r) => `- ${r.full_name}${r.private ? " [private]" : ""} (${r.language || "mixed"}) — ${r.description || "no description"}`)
-    .join("\n");
+  try {
+    const owner = String(ownerInput || DEFAULT_GITHUB_OWNER).trim();
+    const headers = getGithubHeaders();
+    const url =
+      process.env.GITHUB_TOKEN && owner.toLowerCase() === DEFAULT_GITHUB_OWNER.toLowerCase()
+        ? "https://api.github.com/user/repos?sort=updated&per_page=20"
+        : `https://api.github.com/users/${encodeURIComponent(owner)}/repos?sort=updated&per_page=20`;
+    const res = await fetch(url, { headers, signal: AbortSignal.timeout(7000) });
+    if (!res.ok) return `GitHub API returned ${res.status} listing repos for ${owner}.`;
+    const repos = await res.json();
+    if (!Array.isArray(repos) || repos.length === 0) return `No repositories found for ${owner}.`;
+    return repos
+      .slice(0, 15)
+      .map((r) => `- ${r.full_name}${r.private ? " [private]" : ""} (${r.language || "mixed"}) — ${r.description || "no description"}`)
+      .join("\n");
+  } catch (err) {
+    return `GitHub error listing repos: ${err?.message || "timeout"}`;
+  }
 }
 
 async function githubListFiles(repoInput, dirPath = "") {
-  const fullRepo = resolveGithubRepo(repoInput);
-  const cleanPath = String(dirPath || "").trim().replace(/^\/+|\/+$/g, "");
-  const encodedPath = cleanPath ? "/" + cleanPath.split("/").map(encodeURIComponent).join("/") : "";
-  const url = `https://api.github.com/repos/${fullRepo}/contents${encodedPath}`;
-  const res = await fetch(url, { headers: getGithubHeaders(), signal: AbortSignal.timeout(7000) });
-  if (!res.ok) return `Could not list "${cleanPath || "/"}" in ${fullRepo} (HTTP ${res.status}).`;
-  const items = await res.json();
-  if (!Array.isArray(items)) {
-    return `"${cleanPath}" in ${fullRepo} is a file (${items.size || 0} bytes), not a folder.`;
+  try {
+    const fullRepo = resolveGithubRepo(repoInput);
+    const cleanPath = String(dirPath || "").trim().replace(/^\/+|\/+$/g, "");
+    const encodedPath = cleanPath ? "/" + cleanPath.split("/").map(encodeURIComponent).join("/") : "";
+    const url = `https://api.github.com/repos/${fullRepo}/contents${encodedPath}`;
+    const res = await fetch(url, { headers: getGithubHeaders(), signal: AbortSignal.timeout(7000) });
+    if (!res.ok) return `Could not list "${cleanPath || "/"}" in ${fullRepo} (HTTP ${res.status}).`;
+    const items = await res.json();
+    if (!Array.isArray(items)) {
+      return `"${cleanPath}" in ${fullRepo} is a file (${items.size || 0} bytes), not a folder.`;
+    }
+    const sorted = [...items].sort((a, b) => (a.type === b.type ? a.name.localeCompare(b.name) : a.type === "dir" ? -1 : 1));
+    return sorted
+      .slice(0, 60)
+      .map((item) => `${item.type === "dir" ? "[DIR]" : "[FILE]"} ${item.path} (${item.size || 0}b)`)
+      .join("\n");
+  } catch (err) {
+    return `GitHub error listing files: ${err?.message || "timeout"}`;
   }
-  const sorted = [...items].sort((a, b) => (a.type === b.type ? a.name.localeCompare(b.name) : a.type === "dir" ? -1 : 1));
-  return sorted
-    .slice(0, 60)
-    .map((item) => `${item.type === "dir" ? "[DIR]" : "[FILE]"} ${item.path} (${item.size || 0}b)`)
-    .join("\n");
 }
 
 async function githubReadFile(repoInput, filePath, startLine = 1, endLine = 260) {
-  const fullRepo = resolveGithubRepo(repoInput);
-  const cleanPath = String(filePath || "").trim().replace(/^\/+/, "");
-  if (!cleanPath) return "Missing file path to read.";
-  const encodedPath = cleanPath.split("/").map(encodeURIComponent).join("/");
-  const url = `https://api.github.com/repos/${fullRepo}/contents/${encodedPath}`;
-  const res = await fetch(url, { headers: getGithubHeaders(), signal: AbortSignal.timeout(8000) });
-  if (!res.ok) return `Could not read "${cleanPath}" in ${fullRepo} (HTTP ${res.status}).`;
-  const data = await res.json();
-  if (Array.isArray(data)) {
-    return `"${cleanPath}" is a directory, not a file. Use github_list_files instead.`;
+  try {
+    const fullRepo = resolveGithubRepo(repoInput);
+    const cleanPath = String(filePath || "").trim().replace(/^\/+/, "");
+    if (!cleanPath) return "Missing file path to read.";
+    const encodedPath = cleanPath.split("/").map(encodeURIComponent).join("/");
+    const url = `https://api.github.com/repos/${fullRepo}/contents/${encodedPath}`;
+    const res = await fetch(url, { headers: getGithubHeaders(), signal: AbortSignal.timeout(8000) });
+    if (!res.ok) return `Could not read "${cleanPath}" in ${fullRepo} (HTTP ${res.status}).`;
+    const data = await res.json();
+    if (Array.isArray(data)) {
+      return `"${cleanPath}" is a directory, not a file. Use github_list_files instead.`;
+    }
+    let content = "";
+    if (data.content && data.encoding === "base64") {
+      content = Buffer.from(data.content, "base64").toString("utf8");
+    } else if (data.download_url) {
+      const rawRes = await fetch(data.download_url, { headers: getGithubHeaders(), signal: AbortSignal.timeout(8000) });
+      if (rawRes.ok) content = await rawRes.text();
+    }
+    if (!content) return `File "${cleanPath}" is empty or binary.`;
+    const lines = content.split("\n");
+    const total = lines.length;
+    const s = Math.min(Math.max(1, toIntOr(startLine, 1)), Math.max(1, total));
+    const e = Math.min(total, Math.max(s, toIntOr(endLine, s + 259)));
+    const slice = lines
+      .slice(s - 1, e)
+      .map((line, idx) => `${s + idx}: ${line}`)
+      .join("\n");
+    return `File: ${fullRepo}/${cleanPath} (lines ${s}-${e} of ${total})\n${slice.slice(0, 7500)}`;
+  } catch (err) {
+    return `GitHub error reading file: ${err?.message || "timeout"}`;
   }
-  let content = "";
-  if (data.content && data.encoding === "base64") {
-    content = Buffer.from(data.content, "base64").toString("utf8");
-  } else if (data.download_url) {
-    const rawRes = await fetch(data.download_url, { headers: getGithubHeaders(), signal: AbortSignal.timeout(8000) });
-    if (rawRes.ok) content = await rawRes.text();
-  }
-  if (!content) return `File "${cleanPath}" is empty or binary.`;
-  const lines = content.split("\n");
-  const total = lines.length;
-  const s = Math.min(Math.max(1, toIntOr(startLine, 1)), Math.max(1, total));
-  const e = Math.min(total, Math.max(s, toIntOr(endLine, s + 259)));
-  const slice = lines
-    .slice(s - 1, e)
-    .map((line, idx) => `${s + idx}: ${line}`)
-    .join("\n");
-  return `File: ${fullRepo}/${cleanPath} (lines ${s}-${e} of ${total})\n${slice.slice(0, 12000)}`;
 }
 
 async function githubSearchCode(repoInput, query) {
@@ -1259,14 +1271,14 @@ async function runAssistBrain(message, options = {}) {
   }
 
   const [recentMessages, memories] = await Promise.all([
-    getRecentMessages(8),
-    getAllMemories(30)
+    getRecentMessages(6),
+    getAllMemories(20)
   ]);
 
   const systemContent = buildBrainPrompt({ allowActions, fullAgent, v3Agent, memories, phoneState });
   const historyMsgs = recentMessages.map((m) => ({
     role: m.role === "assistant" ? "assistant" : "user",
-    content: String(m.content || "").slice(0, 320)
+    content: String(m.content || "").slice(0, 220)
   }));
 
   const loopMessages = [
@@ -1277,13 +1289,23 @@ async function runAssistBrain(message, options = {}) {
 
   const MAX_STEPS = 4;
   let lastParsedReply = "";
+  let lastToolContext = "";
 
   for (let step = 0; step < MAX_STEPS; step++) {
-    const raw = await callBrainWithFallback(loopMessages, {
-      temperature: 0.25,
-      jsonMode: true,
-      maxTokens: fullAgent ? 420 : 900
-    });
+    let raw = "";
+    try {
+      raw = await callBrainWithFallback(loopMessages, {
+        temperature: 0.25,
+        jsonMode: true,
+        maxTokens: fullAgent ? 360 : 750
+      });
+    } catch (loopErr) {
+      if (step > 0 && lastToolContext) {
+        console.warn("Step " + step + " brain fallback to plain synthesis:", loopErr?.message || loopErr);
+        break;
+      }
+      throw loopErr;
+    }
     const parsed = extractFirstJsonObject(raw);
 
     if (allowActions && parsed) {
@@ -1312,11 +1334,14 @@ async function runAssistBrain(message, options = {}) {
         await saveMessage("assistant", resObj.reply || `[Tool: ${parsed.use_tool}]`);
         return resObj;
       }
-      loopMessages.push({ role: "assistant", content: raw.slice(0, 500) });
-      loopMessages.push({
-        role: "user",
-        content: `Tool observation (${parsed.use_tool}):\n${toolOutcome.contextBlock}\n\nDecide your next JSON step: call another tool if needed (e.g. read a specific file after listing files), OR return final {"reply":"..."}.`
-      });
+      lastToolContext = String(toolOutcome.contextBlock || "").slice(0, 5000);
+      if (step < MAX_STEPS - 1) {
+        loopMessages.push({ role: "assistant", content: raw.slice(0, 400) });
+        loopMessages.push({
+          role: "user",
+          content: `Tool observation (${parsed.use_tool}):\n${lastToolContext}\n\nDecide next JSON step: call another tool if needed, OR return {"reply":"..."}.`
+        });
+      }
       continue;
     }
 
@@ -1325,17 +1350,26 @@ async function runAssistBrain(message, options = {}) {
   }
 
   if (!lastParsedReply) {
-    const synthRaw = await callBrainWithFallback(
-      [
-        {
-          role: "system",
-          content: `${BASE_SYSTEM_PROMPT}\n${fullAgent ? "Keep answer concise (1-3 spoken sentences, zero markdown)." : "Give a crisp, helpful chat reply based on what you just inspected."}`
-        },
-        ...loopMessages.slice(1)
-      ],
-      { temperature: 0.35, jsonMode: false, maxTokens: fullAgent ? 280 : 900 }
-    );
-    lastParsedReply = synthRaw;
+    try {
+      const synthRaw = await callBrainWithFallback(
+        [
+          {
+            role: "system",
+            content: `${BASE_SYSTEM_PROMPT}\n${fullAgent ? "Keep answer concise (1-3 spoken sentences, zero markdown)." : "Answer clearly and helpfully using the tool output below."}${lastToolContext ? "\n\n" + lastToolContext : ""}`
+          },
+          ...historyMsgs.slice(-4),
+          { role: "user", content: message }
+        ],
+        { temperature: 0.35, jsonMode: false, maxTokens: fullAgent ? 260 : 750 }
+      );
+      lastParsedReply = synthRaw;
+    } catch (synthErr) {
+      if (lastToolContext) {
+        lastParsedReply = lastToolContext;
+      } else {
+        throw synthErr;
+      }
+    }
   }
 
   const finalReply = fullAgent ? sanitizeSpokenText(lastParsedReply) : sanitizeChatText(lastParsedReply);
@@ -1607,7 +1641,7 @@ app.post("/chat", async (req, res) => {
     res.json({ reply });
   } catch (error) {
     console.error("Chat error:", error);
-    res.status(500).json({ reply: "My systems are offline for a moment, sir." });
+    res.status(500).json({ reply: "My systems are offline for a moment, sir.", debug: String(error?.message || error).slice(0, 240) });
   }
 });
 
@@ -1643,7 +1677,7 @@ app.post("/assist", async (req, res) => {
     res.json(result);
   } catch (error) {
     console.error("Assist error:", error);
-    res.status(500).json({ action: null, reply: "My systems are offline for a moment, sir." });
+    res.status(500).json({ action: null, reply: "My systems are offline for a moment, sir.", debug: String(error?.message || error).slice(0, 240) });
   }
 });
 
