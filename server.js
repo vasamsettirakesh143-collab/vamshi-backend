@@ -23,14 +23,17 @@ const DEFAULT_GITHUB_OWNER = (
 ).trim();
 
 const BRAIN_MODELS = [
-  "meta-llama/llama-4-scout-17b-16e-instruct",
   "llama-3.3-70b-versatile",
+  "openai/gpt-oss-120b",
+  "qwen/qwen3.8-27b",
+  "openai/gpt-oss-20b",
   "llama-3.1-8b-instant"
 ];
 
 const CODE_MODELS = [
   "llama-3.3-70b-versatile",
-  "meta-llama/llama-4-scout-17b-16e-instruct",
+  "qwen/qwen3.8-27b",
+  "openai/gpt-oss-120b",
   "openai/gpt-oss-20b"
 ];
 
@@ -88,7 +91,6 @@ const V3_EXTRA_ACTIONS = [
 const ALLOWED_MIME_TYPES = ["image/jpeg", "image/png", "image/webp"];
 
 const VISION_MODELS = [
-  "meta-llama/llama-4-scout-17b-16e-instruct",
   "qwen/qwen3.8-27b"
 ];
 
@@ -896,6 +898,7 @@ async function synthesizeSpeech(rawText, voicePref = "jarvis") {
 
 function sanitizeSpokenText(raw) {
   const cleaned = String(raw || "")
+    .replace(/<think>[\s\S]*?<\/think>/gi, " ")
     .replace(/```[\s\S]*?```/g, " ")
     .replace(/`([^`]+)`/g, "$1")
     .replace(/[*_#>]/g, "")
@@ -906,7 +909,10 @@ function sanitizeSpokenText(raw) {
 }
 
 function sanitizeChatText(raw) {
-  return String(raw || "").trim() || "Right away, Rakesh.";
+  const cleaned = String(raw || "")
+    .replace(/<think>[\s\S]*?<\/think>/gi, "")
+    .trim();
+  return cleaned || "Right away, Rakesh.";
 }
 
 function buildBrainPrompt({ allowActions, fullAgent, v3Agent, memories, phoneState }) {
@@ -1059,6 +1065,15 @@ function rescueFailedGroqToolCall(error) {
   }
 }
 
+function compactGroqError(model, err) {
+  const shortModel = String(model).split("/").pop();
+  const status = err?.status || "";
+  const raw = String(err?.message || err || "");
+  const codeMatch = raw.match(/"code"\s*:\s*"([^"]+)"/) || raw.match(/"message"\s*:\s*"([^"]{1,55})"/);
+  const detail = codeMatch ? codeMatch[1] : raw.replace(/\s+/g, " ").slice(0, 55);
+  return `${shortModel}:${status || "err"}(${detail})`;
+}
+
 async function callBrainWithFallback(messages, { temperature = 0.25, jsonMode = false, maxTokens = 700 } = {}) {
   const errors = [];
   for (const model of BRAIN_MODELS) {
@@ -1078,10 +1093,12 @@ async function callBrainWithFallback(messages, { temperature = 0.25, jsonMode = 
     } catch (error) {
       const rescued = rescueFailedGroqToolCall(error);
       if (rescued) return rescued;
-      const msg = String(error?.message || error).slice(0, 120);
-      errors.push(`${model}: ${msg}`);
-      console.warn(`Brain model ${model} failed (json=${jsonMode}):`, msg);
-      if (jsonMode) {
+      const msg = compactGroqError(model, error);
+      errors.push(msg);
+      console.warn(`Brain model ${model} failed (json=${jsonMode}):`, error?.message || error);
+      const status = Number(error?.status || 0);
+      const shouldRetryPlain = jsonMode && (status === 400 || (!status && !String(error?.message || "").includes("429") && !String(error?.message || "").includes("404")));
+      if (shouldRetryPlain) {
         try {
           const retryResp = await groq.chat.completions.create({
             model,
@@ -1094,9 +1111,9 @@ async function callBrainWithFallback(messages, { temperature = 0.25, jsonMode = 
         } catch (retryErr) {
           const rescuedRetry = rescueFailedGroqToolCall(retryErr);
           if (rescuedRetry) return rescuedRetry;
-          const retryMsg = String(retryErr?.message || retryErr).slice(0, 120);
-          errors.push(`${model}(plain): ${retryMsg}`);
-          console.warn(`Brain model ${model} retry failed:`, retryMsg);
+          const retryMsg = compactGroqError(model + "(plain)", retryErr);
+          errors.push(retryMsg);
+          console.warn(`Brain model ${model} retry failed:`, retryErr?.message || retryErr);
         }
       }
     }
@@ -1105,7 +1122,7 @@ async function callBrainWithFallback(messages, { temperature = 0.25, jsonMode = 
 }
 
 function extractFirstJsonObject(raw) {
-  const text = String(raw || "").trim();
+  const text = String(raw || "").replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
   const unfenced = text.replace(/^```(?:json)?\s*/i, "").replace(/```$/i, "").trim();
   if (unfenced.startsWith("{") && unfenced.endsWith("}")) {
     try {
@@ -1683,7 +1700,7 @@ app.post("/chat", async (req, res) => {
     res.json({ reply });
   } catch (error) {
     console.error("Chat error:", error);
-    res.status(500).json({ reply: "My systems are offline for a moment, sir.", debug: String(error?.message || error).slice(0, 240) });
+    res.status(500).json({ reply: "My systems are offline for a moment, sir.", debug: String(error?.message || error).slice(0, 500) });
   }
 });
 
@@ -1719,7 +1736,7 @@ app.post("/assist", async (req, res) => {
     res.json(result);
   } catch (error) {
     console.error("Assist error:", error);
-    res.status(500).json({ action: null, reply: "My systems are offline for a moment, sir.", debug: String(error?.message || error).slice(0, 240) });
+    res.status(500).json({ action: null, reply: "My systems are offline for a moment, sir.", debug: String(error?.message || error).slice(0, 500) });
   }
 });
 
