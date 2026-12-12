@@ -23,10 +23,9 @@ const DEFAULT_GITHUB_OWNER = (
 ).trim();
 
 const BRAIN_MODELS = [
-  "llama-3.3-70b-versatile",
   "meta-llama/llama-4-scout-17b-16e-instruct",
-  "llama-3.1-8b-instant",
-  "openai/gpt-oss-20b"
+  "llama-3.3-70b-versatile",
+  "llama-3.1-8b-instant"
 ];
 
 const CODE_MODELS = [
@@ -977,7 +976,7 @@ function buildBrainPrompt({ allowActions, fullAgent, v3Agent, memories, phoneSta
       ? `PHONE & BODY ACTIONS (choose whenever the phone should act):\n${basePhoneActions}${v3PhoneActions}`
       : `PHONE ACTIONS:\n${basicOnlyActions}`;
 
-  const serverToolsBlock = `BACKEND & CREATOR TOOLS (you can call these in multiple steps before answering):
+  const serverToolsBlock = `BACKEND JSON COMMANDS (output as raw JSON only, NEVER use function/tool-calling syntax):
 - build_site: {"use_tool":"build_site","slug":"short-kebab-slug","title":"Site Title","description":"detailed prompt of what website or playable game to create"} — ACTUALLY builds and publishes a live working HTML/CSS/JS website or game at ${PUBLIC_BASE_URL}/sites/<slug>. Use this whenever Rakesh asks to create/make/build a website, landing page, tool, or web game!
 - edit_site: {"use_tool":"edit_site","slug":"existing-slug","instructions":"what to change or add"} — updates an existing website/game Vamshi built.
 - list_sites: {"use_tool":"list_sites"} — lists websites/games already built.
@@ -1000,9 +999,9 @@ Current date/time in India (IST): ${nowIst}
 ${phoneState ? `Live phone state: ${phoneState}\n` : ""}${modeHint}
 
 STRICT OUTPUT FORMAT:
-Return EXACTLY ONE valid JSON object (no text outside JSON):
+Respond with ONLY a raw JSON object text (never invoke native function-calling):
 1) Phone/body action: {"action":"...","...":"..."}
-2) Backend tool call: {"use_tool":"...","...":"..."}
+2) Backend command: {"use_tool":"...","...":"..."}
 3) Final direct reply: {"reply":"your response"}
 
 EXAMPLES:
@@ -1023,8 +1022,45 @@ ${phoneToolsBlock ? phoneToolsBlock + "\n\n" : ""}${serverToolsBlock}`;
   return prompt;
 }
 
+function rescueFailedGroqToolCall(error) {
+  try {
+    let fg = error?.error?.error?.failed_generation || error?.error?.failed_generation || "";
+    if (!fg && error?.message) {
+      const idx = error.message.indexOf("{");
+      if (idx !== -1) {
+        const parsedErr = JSON.parse(error.message.slice(idx));
+        fg = parsedErr?.error?.failed_generation || parsedErr?.failed_generation || "";
+      }
+    }
+    if (!fg) return "";
+    const xmlMatch = fg.match(/<function\s*=\s*([a-zA-Z0-9_.-]+)[^>]*>([\s\S]*?)<\/function>/i);
+    if (xmlMatch) {
+      const fnName = xmlMatch[1].trim();
+      const argsObj = extractFirstJsonObject(xmlMatch[2]) || {};
+      if (argsObj.use_tool || argsObj.action) return JSON.stringify(argsObj);
+      return JSON.stringify({ use_tool: fnName, ...argsObj });
+    }
+    const obj = extractFirstJsonObject(fg);
+    if (!obj || typeof obj !== "object") return "";
+    if (obj.name) {
+      let args = {};
+      if (typeof obj.arguments === "string") {
+        try { args = JSON.parse(obj.arguments); } catch {}
+      } else if (obj.arguments && typeof obj.arguments === "object") {
+        args = obj.arguments;
+      }
+      if (args.use_tool || args.action) return JSON.stringify(args);
+      return JSON.stringify({ use_tool: String(obj.name), ...args });
+    }
+    if (obj.use_tool || obj.action || obj.reply) return JSON.stringify(obj);
+    return "";
+  } catch {
+    return "";
+  }
+}
+
 async function callBrainWithFallback(messages, { temperature = 0.25, jsonMode = false, maxTokens = 700 } = {}) {
-  let lastError = null;
+  const errors = [];
   for (const model of BRAIN_MODELS) {
     try {
       const payload = {
@@ -1040,8 +1076,11 @@ async function callBrainWithFallback(messages, { temperature = 0.25, jsonMode = 
       const text = resp.choices?.[0]?.message?.content?.trim();
       if (text) return text;
     } catch (error) {
-      lastError = error;
-      console.warn(`Brain model ${model} failed (json=${jsonMode}):`, error?.message || error);
+      const rescued = rescueFailedGroqToolCall(error);
+      if (rescued) return rescued;
+      const msg = String(error?.message || error).slice(0, 120);
+      errors.push(`${model}: ${msg}`);
+      console.warn(`Brain model ${model} failed (json=${jsonMode}):`, msg);
       if (jsonMode) {
         try {
           const retryResp = await groq.chat.completions.create({
@@ -1053,13 +1092,16 @@ async function callBrainWithFallback(messages, { temperature = 0.25, jsonMode = 
           const retryText = retryResp.choices?.[0]?.message?.content?.trim();
           if (retryText) return retryText;
         } catch (retryErr) {
-          lastError = retryErr;
-          console.warn(`Brain model ${model} retry failed:`, retryErr?.message || retryErr);
+          const rescuedRetry = rescueFailedGroqToolCall(retryErr);
+          if (rescuedRetry) return rescuedRetry;
+          const retryMsg = String(retryErr?.message || retryErr).slice(0, 120);
+          errors.push(`${model}(plain): ${retryMsg}`);
+          console.warn(`Brain model ${model} retry failed:`, retryMsg);
         }
       }
     }
   }
-  throw lastError || new Error("All brain models unavailable");
+  throw new Error(errors.join(" | ") || "All brain models unavailable");
 }
 
 function extractFirstJsonObject(raw) {
@@ -1339,7 +1381,7 @@ async function runAssistBrain(message, options = {}) {
         loopMessages.push({ role: "assistant", content: raw.slice(0, 400) });
         loopMessages.push({
           role: "user",
-          content: `Tool observation (${parsed.use_tool}):\n${lastToolContext}\n\nDecide next JSON step: call another tool if needed, OR return {"reply":"..."}.`
+          content: `Data returned from ${parsed.use_tool}:\n${lastToolContext}\n\nNow respond with JSON {"reply":"your answer"} (or another {"use_tool":"..."} if more data is strictly needed).`
         });
       }
       continue;
