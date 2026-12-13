@@ -80,6 +80,7 @@ const V3_EXTRA_ACTIONS = [
   "create_file",
   "read_file",
   "list_files",
+  "search_files",
   "delete_file",
   "change_setting",
   "tap_text",
@@ -711,7 +712,6 @@ async function fetchWikipediaSummary(query) {
     return null;
   }
 }
-
 async function fetchLiveMarketSnippet(query) {
   const q = query.toLowerCase();
   const lines = [];
@@ -922,44 +922,33 @@ function buildBrainPrompt({ allowActions, fullAgent, v3Agent, memories, phoneSta
     timeStyle: "short"
   });
 
-  const basePhoneActions = `- see_screen: {"action":"see_screen","question":"concise instruction"} — user asks about what is on screen, a game/chess board, app, chat, or wants help replying/playing next move.
-- see_back_camera: {"action":"see_back_camera","question":"concise instruction"} — inspect objects, labels, surroundings with rear camera.
-- see_front_camera: {"action":"see_front_camera","question":"concise instruction"} — check Rakesh's appearance or recognize him.
-- save_face: {"action":"save_face","question":"save Rakesh's face"}
-- forget_face: {"action":"forget_face"}
-- stop_screen_share: {"action":"stop_screen_share"}
+  const basePhoneActions = `- see_screen: {"action":"see_screen","question":"instruction"} — analyze screen, game/chess board, or help reply.
+- see_back_camera: {"action":"see_back_camera","question":"instruction"} — rear camera vision.
+- see_front_camera: {"action":"see_front_camera","question":"instruction"} — front camera vision.
+- save_face: {"action":"save_face","question":"save Rakesh's face"} | forget_face: {"action":"forget_face"} | stop_screen_share: {"action":"stop_screen_share"}
 - youtube_search: {"action":"youtube_search","query":"search text"}
 - whatsapp: {"action":"whatsapp","contact":"name","message":"optional text"}
 - call: {"action":"call","contact":"name"}
-- open_app: {"action":"open_app","app":"app name"}
+- open_app: {"action":"open_app","app":"app name"} (ONLY for real launchable apps like WhatsApp, Chrome, Camera, YouTube — NEVER for Bluetooth, Wi-Fi, Settings, Notes, or Files!)
 - navigate: {"action":"navigate","destination":"place"}
-- flashlight: {"action":"flashlight","state":"on"} ("on" or "off" — infer from context like "pitch dark")
-- volume: {"action":"volume","direction":"up"} ("up", "down", "mute", "unmute", "max")
-- battery: {"action":"battery"}
-- alarm: {"action":"alarm","hour":7,"minute":30,"label":"wake up"} (24h)
-- timer: {"action":"timer","seconds":300,"label":"tea"}
-- lock_screen: {"action":"lock_screen"}
-- screenshot: {"action":"screenshot"}
-- go_home: {"action":"go_home"}
-- go_back: {"action":"go_back"}
-- answer_call: {"action":"answer_call","speaker":false}
-- end_call: {"action":"end_call"}
-- take_call_receptionist: {"action":"take_call_receptionist"}
-- reject_call_with_message: {"action":"reject_call_with_message","message":"short polite busy text"}
-- set_receptionist_mode: {"action":"set_receptionist_mode","state":"on"}`;
+- flashlight: {"action":"flashlight","state":"on"} ("on"|"off")
+- volume: {"action":"volume","direction":"up"} ("up"|"down"|"mute"|"unmute"|"max")
+- battery: {"action":"battery"} | alarm: {"action":"alarm","hour":7,"minute":30,"label":"wake up"} | timer: {"action":"timer","seconds":300,"label":"tea"}
+- lock_screen: {"action":"lock_screen"} | screenshot: {"action":"screenshot"} | go_home: {"action":"go_home"} | go_back: {"action":"go_back"}
+- answer_call: {"action":"answer_call","speaker":false} | end_call: {"action":"end_call"} | take_call_receptionist: {"action":"take_call_receptionist"}
+- reject_call_with_message: {"action":"reject_call_with_message","message":"short busy text"} | set_receptionist_mode: {"action":"set_receptionist_mode","state":"on"}`;
 
   const v3PhoneActions = v3Agent
     ? `
-- open_url: {"action":"open_url","url":"https://..."} — open a website in the phone browser.
-- create_file: {"action":"create_file","path":"Documents/notes.txt","content":"file text","append":false} — create or write a file in phone storage.
-- read_file: {"action":"read_file","path":"Documents/notes.txt"} — read a file from phone storage.
-- list_files: {"action":"list_files","path":"Download"} — list files in phone storage.
-- delete_file: {"action":"delete_file","path":"Documents/old.txt"} — delete a user file from phone storage.
-- change_setting: {"action":"change_setting","setting":"brightness|timeout|auto_rotate|ringer|wifi_panel|bluetooth|dark_mode|battery|location|display|apps","value":"e.g. 80 or silent or on or open"}
-- tap_text: {"action":"tap_text","text":"button text"} — tap a visible button/item on screen.
-- tap_xy: {"action":"tap_xy","x":540,"y":1200} — tap exact screen coordinates.
-- type_text: {"action":"type_text","text":"hello"} — type text into focused input on screen.
-- scroll_screen: {"action":"scroll_screen","direction":"down"} ("up" or "down")`
+- open_url: {"action":"open_url","url":"https://..."}
+- create_file: {"action":"create_file","path":"Documents/notes.txt","content":"note text","append":false} — create/write note or file (EXACT name "create_file" with underscore!).
+- read_file: {"action":"read_file","path":"Documents/notes.txt"}
+- list_files: {"action":"list_files","path":"Download"} — list a storage folder (Download, Documents, Pictures, DCIM, or "" for root).
+- search_files: {"action":"search_files","query":"keyword","path":""} — search files and folders across phone storage by name/keyword.
+- delete_file: {"action":"delete_file","path":"Documents/old.txt"}
+- change_setting: {"action":"change_setting","setting":"bluetooth|wifi|brightness|timeout|auto_rotate|ringer|dark_mode|battery|location|display|apps|hotspot|sound|storage","value":"open|on|off|70|silent"}
+- tap_text: {"action":"tap_text","text":"button text"} | tap_xy: {"action":"tap_xy","x":540,"y":1200} | scroll_screen: {"action":"scroll_screen","direction":"down"}
+- type_text: {"action":"type_text","text":"hello"} — ONLY when user explicitly says to type/enter text into another app's screen input box (NEVER use for normal chatting or replying!).`
     : "";
 
   const basicOnlyActions = `- whatsapp: {"action":"whatsapp","contact":"name","message":"optional text"}
@@ -968,62 +957,44 @@ function buildBrainPrompt({ allowActions, fullAgent, v3Agent, memories, phoneSta
 - navigate: {"action":"navigate","destination":"place"}
 - flashlight: {"action":"flashlight","state":"on"}
 - volume: {"action":"volume","direction":"up"}
-- battery: {"action":"battery"}
-- alarm: {"action":"alarm","hour":7,"minute":30,"label":"wake up"}
-- timer: {"action":"timer","seconds":300,"label":"tea"}
-- lock_screen: {"action":"lock_screen"}
-- screenshot: {"action":"screenshot"}
-- go_home: {"action":"go_home"}
-- go_back: {"action":"go_back"}`;
+- battery: {"action":"battery"} | alarm: {"action":"alarm","hour":7,"minute":30,"label":"wake up"} | timer: {"action":"timer","seconds":300,"label":"tea"}
+- lock_screen: {"action":"lock_screen"} | screenshot: {"action":"screenshot"} | go_home: {"action":"go_home"} | go_back: {"action":"go_back"}`;
 
   const phoneToolsBlock = !allowActions
     ? ""
     : fullAgent
-      ? `PHONE & BODY ACTIONS (choose whenever the phone should act):\n${basePhoneActions}${v3PhoneActions}`
+      ? `PHONE & BODY ACTIONS:\n${basePhoneActions}${v3PhoneActions}`
       : `PHONE ACTIONS:\n${basicOnlyActions}`;
 
-  const serverToolsBlock = `BACKEND JSON COMMANDS (output as raw JSON only, NEVER use function/tool-calling syntax):
-- build_site: {"use_tool":"build_site","slug":"short-kebab-slug","title":"Site Title","description":"detailed prompt of what website or playable game to create"} — ACTUALLY builds and publishes a live working HTML/CSS/JS website or game at ${PUBLIC_BASE_URL}/sites/<slug>. Use this whenever Rakesh asks to create/make/build a website, landing page, tool, or web game!
-- edit_site: {"use_tool":"edit_site","slug":"existing-slug","instructions":"what to change or add"} — updates an existing website/game Vamshi built.
-- list_sites: {"use_tool":"list_sites"} — lists websites/games already built.
-- github_list_repos: {"use_tool":"github_list_repos","owner":"${DEFAULT_GITHUB_OWNER}"} — list Rakesh's GitHub repositories.
-- github_list_files: {"use_tool":"github_list_files","repo":"vamshi-native","path":"native"} — browse files/folders in a GitHub repo.
-- github_read_file: {"use_tool":"github_read_file","repo":"vamshi-native","path":"native/MainActivity.java","startLine":1,"endLine":220} — read real source code from GitHub.
-- github_search_code: {"use_tool":"github_search_code","repo":"vamshi-native","query":"keyword"} — locate code or paths inside a GitHub repo.
-- web_search: {"use_tool":"web_search","query":"concise search query"} — live news, scores, prices, facts.
-- weather: {"use_tool":"weather","city":"city name"} — live weather.
-- save_memory: {"use_tool":"save_memory","fact":"concise fact about Rakesh"}
-- forget_memory: {"use_tool":"forget_memory","keyword":"keyword"}`;
+  const serverToolsBlock = `BACKEND TOOLS (raw JSON only):
+- build_site: {"use_tool":"build_site","slug":"short-slug","title":"Site Title","description":"detailed web app/game spec"} -> builds live site at ${PUBLIC_BASE_URL}/sites/<slug>
+- edit_site: {"use_tool":"edit_site","slug":"existing-slug","instructions":"changes"} | list_sites: {"use_tool":"list_sites"}
+- github_list_repos: {"use_tool":"github_list_repos","owner":"${DEFAULT_GITHUB_OWNER}"} | github_list_files: {"use_tool":"github_list_files","repo":"vamshi-native","path":""}
+- github_read_file: {"use_tool":"github_read_file","repo":"vamshi-native","path":"native/MainActivity.java","startLine":1,"endLine":220} | github_search_code: {"use_tool":"github_search_code","repo":"vamshi-native","query":"keyword"}
+- web_search: {"use_tool":"web_search","query":"search query"} | weather: {"use_tool":"weather","city":"city name"}
+- save_memory: {"use_tool":"save_memory","fact":"fact"} | forget_memory: {"use_tool":"forget_memory","keyword":"keyword"}`;
 
   const modeHint = fullAgent
-    ? `VOICE MODE ACTIVE: Keep final "reply" crisp, natural, witty spoken text (1 to 3 sentences, NO markdown or emojis).`
-    : `CHAT MODE ACTIVE: You may give clear, rich, helpful answers with specifics, explanations, and live URLs when relevant (avoid robotic filler).`;
+    ? "VOICE/AGENT MODE: Keep final \"reply\" concise (1-3 crisp sentences, zero markdown or emojis)."
+    : "CHAT MODE: Clear, helpful, direct answers.";
 
   let prompt = `${BASE_SYSTEM_PROMPT}
+Time (IST): ${nowIst}
+${phoneState ? `Phone: ${phoneState}\n` : ""}${modeHint}
 
-Current date/time in India (IST): ${nowIst}
-${phoneState ? `Live phone state: ${phoneState}\n` : ""}${modeHint}
-
-STRICT OUTPUT FORMAT:
-Respond with ONLY a raw JSON object text (never invoke native function-calling):
-1) Phone/body action: {"action":"...","...":"..."}
-2) Backend command: {"use_tool":"...","...":"..."}
-3) Final direct reply: {"reply":"your response"}
-
-EXAMPLES:
-- "build me a neon snake game website" -> {"use_tool":"build_site","slug":"neon-snake","title":"Neon Snake","description":"Dark neon cyberpunk playable snake game with swipe + arrow button controls, high score, speed levels, and restart button"}
-- "make the snake gold and faster" -> {"use_tool":"edit_site","slug":"neon-snake","instructions":"Change snake color to glowing gold and slightly increase game speed"}
-- "check my vamshi-native repo files" -> {"use_tool":"github_list_files","repo":"vamshi-native","path":""}
-- "explain CallUtil.java in my github" -> {"use_tool":"github_read_file","repo":"vamshi-native","path":"native/CallUtil.java","startLine":1,"endLine":250}
-- "what move should I play on chess right now?" -> {"action":"see_screen","question":"Analyze the chess board on screen, identify who is at bottom, and suggest the best next move with brief reason."}
-- "turn on flashlight" -> {"action":"flashlight","state":"on"}
-- "tell me a witty jarvis greeting" -> {"reply":"All systems nominal, Rakesh. Ready when you are."}
+RULES:
+1) Output ONLY ONE valid raw JSON object (never 2 objects, never markdown, never function-call XML):
+   {"action":"..."} OR {"use_tool":"..."} OR {"reply":"..."}
+2) Exact snake_case action names ONLY (e.g. "create_file", "list_files", "search_files", "change_setting" — NEVER "createfile").
+3) Settings (bluetooth, wifi, brightness, display, dark mode, silent/ringer, battery, location) MUST use "change_setting", NEVER "open_app".
+4) Notes & phone files ("take/create/save a note", "list/open Downloads/Documents", "search/find file") MUST use "create_file", "list_files", "search_files", "read_file" — NEVER "open_app".
+5) Normal chatting/questions ALWAYS return {"reply":"..."} (NEVER use "type_text" for chatting!).
 
 ${phoneToolsBlock ? phoneToolsBlock + "\n\n" : ""}${serverToolsBlock}`;
 
   if (memories && memories.length > 0) {
-    const factsText = memories.map((m) => `- ${m.fact}`).join("\n");
-    prompt += `\n\nSaved memories about Rakesh:\n${factsText}`;
+    const factsText = memories.slice(0, 12).map((m) => `- ${m.fact}`).join("\n");
+    prompt += `\n\nMemories about Rakesh:\n${factsText}`;
   }
   return prompt;
 }
@@ -1074,9 +1045,19 @@ function compactGroqError(model, err) {
   return `${shortModel}:${status || "err"}(${detail})`;
 }
 
+const disabledBrainModels = new Map();
+const DISABLED_MODEL_COOLDOWN_MS = 30 * 60 * 1000;
+
 async function callBrainWithFallback(messages, { temperature = 0.25, jsonMode = false, maxTokens = 700 } = {}) {
   const errors = [];
-  for (const model of BRAIN_MODELS) {
+  const now = Date.now();
+  let candidates = BRAIN_MODELS.filter((m) => (disabledBrainModels.get(m) || 0) <= now);
+  if (candidates.length === 0) {
+    disabledBrainModels.clear();
+    candidates = BRAIN_MODELS;
+  }
+
+  for (const model of candidates) {
     try {
       const payload = {
         model,
@@ -1097,7 +1078,11 @@ async function callBrainWithFallback(messages, { temperature = 0.25, jsonMode = 
       errors.push(msg);
       console.warn(`Brain model ${model} failed (json=${jsonMode}):`, error?.message || error);
       const status = Number(error?.status || 0);
-      const shouldRetryPlain = jsonMode && (status === 400 || (!status && !String(error?.message || "").includes("429") && !String(error?.message || "").includes("404")));
+      if (status === 404 || String(error?.message || "").includes("model_not_found")) {
+        disabledBrainModels.set(model, Date.now() + DISABLED_MODEL_COOLDOWN_MS);
+        continue;
+      }
+      const shouldRetryPlain = jsonMode && (status === 400 || (!status && !String(error?.message || "").includes("429")));
       if (shouldRetryPlain) {
         try {
           const retryResp = await groq.chat.completions.create({
@@ -1121,6 +1106,44 @@ async function callBrainWithFallback(messages, { temperature = 0.25, jsonMode = 
   throw new Error(errors.join(" | ") || "All brain models unavailable");
 }
 
+function scanFirstBalancedJson(str) {
+  let start = -1;
+  let depth = 0;
+  let inStr = false;
+  let esc = false;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (start === -1) {
+      if (ch === "{") {
+        start = i;
+        depth = 1;
+      }
+      continue;
+    }
+    if (inStr) {
+      if (esc) {
+        esc = false;
+      } else if (ch === "\\") {
+        esc = true;
+      } else if (ch === '"') {
+        inStr = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inStr = true;
+    } else if (ch === "{") {
+      depth++;
+    } else if (ch === "}") {
+      depth--;
+      if (depth === 0) {
+        return str.slice(start, i + 1);
+      }
+    }
+  }
+  return "";
+}
+
 function extractFirstJsonObject(raw) {
   const text = String(raw || "").replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
   const unfenced = text.replace(/^```(?:json)?\s*/i, "").replace(/```$/i, "").trim();
@@ -1129,11 +1152,10 @@ function extractFirstJsonObject(raw) {
       return JSON.parse(unfenced);
     } catch {}
   }
-  const start = unfenced.indexOf("{");
-  const end = unfenced.lastIndexOf("}");
-  if (start !== -1 && end > start) {
+  const firstSlice = scanFirstBalancedJson(unfenced);
+  if (firstSlice) {
     try {
-      return JSON.parse(unfenced.slice(start, end + 1));
+      return JSON.parse(firstSlice);
     } catch {}
   }
   return null;
@@ -1145,10 +1167,51 @@ function toIntOr(val, fallback) {
   return Number.isFinite(n) ? Math.trunc(n) : fallback;
 }
 
+const ACTION_ALIASES = {
+  createfile: "create_file",
+  writefile: "create_file",
+  write_file: "create_file",
+  takenote: "create_file",
+  take_note: "create_file",
+  createnote: "create_file",
+  create_note: "create_file",
+  readfile: "read_file",
+  openfile: "read_file",
+  open_file: "read_file",
+  listfiles: "list_files",
+  openfolder: "list_files",
+  open_folder: "list_files",
+  searchfiles: "search_files",
+  searchfile: "search_files",
+  findfile: "search_files",
+  find_file: "search_files",
+  findfiles: "search_files",
+  find_files: "search_files",
+  deletefile: "delete_file",
+  changesetting: "change_setting",
+  opensetting: "change_setting",
+  open_setting: "change_setting",
+  openapp: "open_app",
+  openurl: "open_url",
+  taptext: "tap_text",
+  tapxy: "tap_xy",
+  typetext: "type_text",
+  scrollscreen: "scroll_screen"
+};
+
 function normalizePhoneAction(parsed, allowedActions) {
   if (!parsed || typeof parsed !== "object") return null;
-  const actionType = String(parsed.action || parsed.type || "").trim();
+  let actionType = String(parsed.action || parsed.type || "").trim();
+  const aliasKey = actionType.toLowerCase().replace(/[^a-z_]/g, "");
+  if (ACTION_ALIASES[aliasKey]) {
+    actionType = ACTION_ALIASES[aliasKey];
+  }
   if (!allowedActions.includes(actionType)) return null;
+
+  let filePath = String(parsed.path || "");
+  if (actionType === "create_file" && !filePath.trim()) {
+    filePath = "Documents/notes.txt";
+  }
 
   return {
     type: actionType,
@@ -1166,7 +1229,7 @@ function normalizePhoneAction(parsed, allowedActions) {
     seconds: toIntOr(parsed.seconds, 0),
     label: String(parsed.label || ""),
     url: String(parsed.url || ""),
-    path: String(parsed.path || ""),
+    path: filePath,
     content: String(parsed.content || ""),
     append: Boolean(parsed.append),
     setting: String(parsed.setting || ""),
@@ -1177,6 +1240,119 @@ function normalizePhoneAction(parsed, allowedActions) {
   };
 }
 
+function emptyPhoneAction(type, overrides = {}) {
+  return normalizePhoneAction({ type, ...overrides }, [type]);
+}
+
+function detectKnownFolder(lower) {
+  if (/\bdownloads?\b/.test(lower)) return "Download";
+  if (/\bdocuments?|docs\b/.test(lower)) return "Documents";
+  if (/\bpictures?|photos?\b/.test(lower)) return "Pictures";
+  if (/\bdcim|camera\b/.test(lower)) return "DCIM";
+  if (/\bmusic\b/.test(lower)) return "Music";
+  if (/\bmovies?|videos?\b/.test(lower)) return "Movies";
+  return "";
+}
+
+function tryDirectPhoneIntent(message, v3Agent) {
+  if (!v3Agent) return null;
+  const raw = String(message || "").trim();
+  const lower = raw.toLowerCase();
+  if (!raw || /\b(github|repo|code|website|site|explain|what is|how does|who is)\b/.test(lower)) {
+    return null;
+  }
+
+  const settingChecks = [
+    ["bluetooth", /\bbluetooth\b/],
+    ["wifi", /\b(wi-?fi|wifi|internet settings)\b/],
+    ["hotspot", /\bhotspot\b/],
+    ["battery", /\b(battery saver|power saving)\b/],
+    ["location", /\b(location settings|gps settings)\b/],
+    ["dark_mode", /\b(dark mode|display settings)\b/],
+    ["sound", /\b(sound settings)\b/],
+    ["storage", /\b(storage settings)\b/]
+  ];
+  for (const [key, rx] of settingChecks) {
+    if (rx.test(lower) && /\b(open|show|turn|enable|disable|go to|settings|panel|toggle|switch)\b/.test(lower)) {
+      const val = /\boff|disable\b/.test(lower) ? "off" : /\bon|enable\b/.test(lower) ? "on" : "open";
+      return emptyPhoneAction("change_setting", { setting: key, value: val });
+    }
+  }
+
+  const searchMatch =
+    raw.match(/\b(?:search|find|locate)\s+(?:my\s+)?(?:files?|folders?|storage|downloads?|documents?)\s+(?:for|named|called)?\s*(.+)$/i) ||
+    raw.match(/\b(?:search|find)\s+(.+?)\s+(?:in|inside|from)\s+(?:my\s+)?(?:files?|storage|phone|downloads?|documents?)\s*$/i);
+  if (searchMatch && searchMatch[1]) {
+    const query = searchMatch[1].replace(/^(?:the|file|folder|named|called)\s+/i, "").trim();
+    if (query) {
+      return emptyPhoneAction("search_files", { query, path: detectKnownFolder(lower) });
+    }
+  }
+
+  if (/\b(list|show|browse|check|open)\b/.test(lower) && /\b(files?|folders?|storage|downloads?|documents?|pictures?|dcim)\b/.test(lower) && !/\bfiles?\s+app\b/.test(lower)) {
+    const folder = detectKnownFolder(lower);
+    if (folder || /\b(my\s+files|all\s+files|files|storage|folder)\b/.test(lower)) {
+      return emptyPhoneAction("list_files", { path: folder });
+    }
+  }
+
+  return null;
+}
+
+function fixMisroutedAction(message, actionObj, { allowedActions, phoneState }) {
+  if (!actionObj) return null;
+  const raw = String(message || "").trim();
+  const lower = raw.toLowerCase();
+
+  if (actionObj.type === "open_app") {
+    const appLower = String(actionObj.app || "").toLowerCase();
+    const settingMap = [
+      ["bluetooth", /\bbluetooth\b/],
+      ["wifi", /\b(wi-?fi|wifi|internet)\b/],
+      ["hotspot", /\bhotspot\b/],
+      ["display", /\b(display|dark mode|brightness)\b/],
+      ["battery", /\b(battery|power saver)\b/],
+      ["location", /\b(location|gps)\b/],
+      ["sound", /\b(sound|ringer|dnd|do not disturb)\b/],
+      ["storage", /\bstorage\b/],
+      ["settings", /\bsettings?\b/]
+    ];
+    for (const [key, rx] of settingMap) {
+      if ((rx.test(appLower) || (rx.test(lower) && /\bsettings?\b/.test(lower))) && allowedActions.includes("change_setting")) {
+        return emptyPhoneAction("change_setting", { setting: key, value: "open" });
+      }
+    }
+
+    if ((appLower === "files" || appLower === "file manager" || /\b(files?|folder|downloads?|documents?)\b/.test(lower)) && !/\bfiles?\s+app\b/.test(lower)) {
+      const direct = tryDirectPhoneIntent(raw, allowedActions.includes("search_files"));
+      if (direct) return direct;
+      if (allowedActions.includes("list_files")) {
+        return emptyPhoneAction("list_files", { path: detectKnownFolder(lower) });
+      }
+    }
+
+    if ((appLower === "notes" || appLower === "keep" || /\b(take|create|write|save|add)\s+(a\s+)?note\b/.test(lower)) && !/\b(notes|keep)\s+app\b/.test(lower) && allowedActions.includes("create_file")) {
+      const noteText = raw
+        .replace(/^.*?(?:take|create|write|save|add)\s+(?:a\s+)?note\s*(?:saying|that|:|-)?\s*/i, "")
+        .trim();
+      return emptyPhoneAction("create_file", {
+        path: "Documents/notes.txt",
+        content: noteText || raw,
+        append: true
+      });
+    }
+  }
+
+  if (actionObj.type === "type_text") {
+    const inVamshiApp = String(phoneState || "").includes("fgApp=com.vamshi.ai");
+    const explicitTypeCmd = /^\s*type\s+/i.test(raw) || /\b(type|enter|fill|input)\b.*\b(box|field|search|screen|input|bar)\b/i.test(lower);
+    if (inVamshiApp || !explicitTypeCmd) {
+      return null;
+    }
+  }
+
+  return actionObj;
+}
 async function executeServerTool(toolObj, originalMessage, { fullAgent = false, v3Agent = false } = {}) {
   const toolName = String(toolObj.use_tool || "").trim().toLowerCase();
 
@@ -1225,7 +1401,7 @@ async function executeServerTool(toolObj, originalMessage, { fullAgent = false, 
 
     await addMemory(`Built website "${targetTitle}" at ${liveUrl}`);
     const spoken = fullAgent
-      ? `Done, Rakesh. ${targetTitle} is live at ${liveUrl}. Open chat or say open site once upgraded to launch it.`
+      ? `Done, Rakesh. ${targetTitle} is live at ${liveUrl}. Tap the link or open Chrome to launch it.`
       : `Done, Rakesh! I ${existing ? "updated" : "built"} **${targetTitle}** and published it live:\n${liveUrl}`;
 
     return {
@@ -1329,16 +1505,31 @@ async function runAssistBrain(message, options = {}) {
     return { action: null, reply: memoryReply };
   }
 
+  if (allowActions) {
+    const directAction = tryDirectPhoneIntent(message, v3Agent);
+    if (directAction) {
+      await saveMessage("user", message);
+      await saveMessage("assistant", `Executed ${directAction.type}.`);
+      return { action: directAction, reply: null };
+    }
+  }
+
   const [recentMessages, memories] = await Promise.all([
-    getRecentMessages(6),
-    getAllMemories(20)
+    getRecentMessages(8),
+    getAllMemories(15)
   ]);
 
   const systemContent = buildBrainPrompt({ allowActions, fullAgent, v3Agent, memories, phoneState });
-  const historyMsgs = recentMessages.map((m) => ({
-    role: m.role === "assistant" ? "assistant" : "user",
-    content: String(m.content || "").slice(0, 220)
-  }));
+  const historyMsgs = recentMessages
+    .filter((m) => {
+      const c = String(m.content || "").trim();
+      return c && !c.startsWith("[Action:") && !c.startsWith("[Tool:");
+    })
+    .slice(-5)
+    .map((m) => ({
+      role: m.role === "assistant" ? "assistant" : "user",
+      content: String(m.content || "").slice(0, 200)
+    }));
 
   const loopMessages = [
     { role: "system", content: systemContent },
@@ -1349,6 +1540,7 @@ async function runAssistBrain(message, options = {}) {
   const MAX_STEPS = 4;
   let lastParsedReply = "";
   let lastToolContext = "";
+  let blockedTypeText = false;
 
   for (let step = 0; step < MAX_STEPS; step++) {
     let raw = "";
@@ -1368,20 +1560,29 @@ async function runAssistBrain(message, options = {}) {
     const parsed = extractFirstJsonObject(raw);
 
     if (allowActions && parsed) {
-      const actionObj = normalizePhoneAction(parsed, allowedActions);
+      let actionObj = normalizePhoneAction(parsed, allowedActions);
       if (actionObj) {
-        await saveMessage("user", message);
-        await saveMessage("assistant", `[Action: ${actionObj.type}]`);
-        return { action: actionObj, reply: null };
+        actionObj = fixMisroutedAction(message, actionObj, { allowedActions, phoneState });
+        if (actionObj) {
+          await saveMessage("user", message);
+          await saveMessage("assistant", `Executed ${actionObj.type}.`);
+          return { action: actionObj, reply: null };
+        }
+        blockedTypeText = true;
+        break;
       }
     }
 
-    if (allowActions && parsed && !parsed.action && !parsed.type && parsed.use_tool && allowedActions.includes(String(parsed.use_tool).trim())) {
-      const rescuedAction = normalizePhoneAction({ ...parsed, action: String(parsed.use_tool).trim() }, allowedActions);
-      if (rescuedAction) {
-        await saveMessage("user", message);
-        await saveMessage("assistant", `[Action: ${rescuedAction.type}]`);
-        return { action: rescuedAction, reply: null };
+    if (allowActions && parsed && !parsed.action && !parsed.type && parsed.use_tool) {
+      const aliasTool = ACTION_ALIASES[String(parsed.use_tool).trim().toLowerCase().replace(/[^a-z_]/g, "")] || String(parsed.use_tool).trim();
+      if (allowedActions.includes(aliasTool)) {
+        let rescuedAction = normalizePhoneAction({ ...parsed, action: aliasTool }, allowedActions);
+        rescuedAction = fixMisroutedAction(message, rescuedAction, { allowedActions, phoneState });
+        if (rescuedAction) {
+          await saveMessage("user", message);
+          await saveMessage("assistant", `Executed ${rescuedAction.type}.`);
+          return { action: rescuedAction, reply: null };
+        }
       }
     }
 
@@ -1390,7 +1591,7 @@ async function runAssistBrain(message, options = {}) {
       if (toolOutcome.immediateResult) {
         const resObj = toolOutcome.immediateResult;
         await saveMessage("user", message);
-        await saveMessage("assistant", resObj.reply || `[Tool: ${parsed.use_tool}]`);
+        await saveMessage("assistant", resObj.reply || `Completed ${parsed.use_tool}.`);
         return resObj;
       }
       lastToolContext = String(toolOutcome.contextBlock || "").slice(0, 5000);
@@ -1404,17 +1605,20 @@ async function runAssistBrain(message, options = {}) {
       continue;
     }
 
-    lastParsedReply = parsed?.reply ? String(parsed.reply) : raw;
+    const candidateReply = parsed?.reply ? String(parsed.reply) : (parsed ? "" : raw);
+    if (candidateReply && !/^\[Action:\s*[^\]]+\]$/i.test(candidateReply.trim())) {
+      lastParsedReply = candidateReply;
+    }
     break;
   }
 
-  if (!lastParsedReply) {
+  if (!lastParsedReply || blockedTypeText) {
     try {
       const synthRaw = await callBrainWithFallback(
         [
           {
             role: "system",
-            content: `${BASE_SYSTEM_PROMPT}\n${fullAgent ? "Keep answer concise (1-3 spoken sentences, zero markdown)." : "Answer clearly and helpfully using the tool output below."}${lastToolContext ? "\n\n" + lastToolContext : ""}`
+            content: `${BASE_SYSTEM_PROMPT}\n${fullAgent ? "Respond directly to Rakesh in 1-3 crisp spoken sentences, zero markdown, zero JSON." : "Answer Rakesh naturally and clearly without JSON."}${lastToolContext ? "\n\n" + lastToolContext : ""}`
           },
           ...historyMsgs.slice(-4),
           { role: "user", content: message }
