@@ -42,6 +42,15 @@ const GROQ_TTS_VOICE = "daniel";
 const GROQ_TTS_MAX_CHARS = 195;
 const EDGE_VOICE_JARVIS = "en-GB-RyanNeural";
 const EDGE_VOICE_INDIAN = "en-IN-PrabhatNeural";
+const EDGE_VOICE_TELUGU = "te-IN-MohanNeural";
+const EDGE_VOICE_TELUGU_FEMALE = "te-IN-ShrutiNeural";
+
+const VOICE_PROFILES = {
+  jarvis: { voice: EDGE_VOICE_JARVIS, label: "JARVIS (UK)", rate: "-2%", pitch: "-2Hz" },
+  indian: { voice: EDGE_VOICE_INDIAN, label: "Indian English", rate: "+0%", pitch: "+0Hz" },
+  telugu: { voice: EDGE_VOICE_TELUGU, label: "Telugu (Mohan)", rate: "-2%", pitch: "+0Hz" },
+  telugu_female: { voice: EDGE_VOICE_TELUGU_FEMALE, label: "Telugu (Shruti)", rate: "+0%", pitch: "+0Hz" }
+};
 
 const BASIC_ACTIONS = [
   "whatsapp",
@@ -86,12 +95,17 @@ const V3_EXTRA_ACTIONS = [
   "tap_text",
   "tap_xy",
   "type_text",
-  "scroll_screen"
+  "scroll_screen",
+  "wait",
+  "set_voice",
+  "morning_briefing"
 ];
 
 const ALLOWED_MIME_TYPES = ["image/jpeg", "image/png", "image/webp"];
 
 const VISION_MODELS = [
+  "meta-llama/llama-4-scout-17b-16e-instruct",
+  "meta-llama/llama-4-maverick-17b-16e-instruct",
   "qwen/qwen3.8-27b"
 ];
 
@@ -455,719 +469,7 @@ async function githubListFiles(repoInput, dirPath = "") {
   try {
     const fullRepo = resolveGithubRepo(repoInput);
     const cleanPath = String(dirPath || "").trim().replace(/^\/+|\/+$/g, "");
-    const encodedPath = cleanPath ? "/" + cleanPath.split("/").map(encodeURIComponent).join("/") : "";
-    const url = `https://api.github.com/repos/${fullRepo}/contents${encodedPath}`;
-    const res = await fetch(url, { headers: getGithubHeaders(), signal: AbortSignal.timeout(7000) });
-    if (!res.ok) return `Could not list "${cleanPath || "/"}" in ${fullRepo} (HTTP ${res.status}).`;
-    const items = await res.json();
-    if (!Array.isArray(items)) {
-      return `"${cleanPath}" in ${fullRepo} is a file (${items.size || 0} bytes), not a folder.`;
-    }
-    const sorted = [...items].sort((a, b) => (a.type === b.type ? a.name.localeCompare(b.name) : a.type === "dir" ? -1 : 1));
-    return sorted
-      .slice(0, 60)
-      .map((item) => `${item.type === "dir" ? "[DIR]" : "[FILE]"} ${item.path} (${item.size || 0}b)`)
-      .join("\n");
-  } catch (err) {
-    return `GitHub error listing files: ${err?.message || "timeout"}`;
-  }
-}
-
-async function githubReadFile(repoInput, filePath, startLine = 1, endLine = 260) {
-  try {
-    const fullRepo = resolveGithubRepo(repoInput);
-    const cleanPath = String(filePath || "").trim().replace(/^\/+/, "");
-    if (!cleanPath) return "Missing file path to read.";
-    const encodedPath = cleanPath.split("/").map(encodeURIComponent).join("/");
-    const url = `https://api.github.com/repos/${fullRepo}/contents/${encodedPath}`;
-    const res = await fetch(url, { headers: getGithubHeaders(), signal: AbortSignal.timeout(8000) });
-    if (!res.ok) return `Could not read "${cleanPath}" in ${fullRepo} (HTTP ${res.status}).`;
-    const data = await res.json();
-    if (Array.isArray(data)) {
-      return `"${cleanPath}" is a directory, not a file. Use github_list_files instead.`;
-    }
-    let content = "";
-    if (data.content && data.encoding === "base64") {
-      content = Buffer.from(data.content, "base64").toString("utf8");
-    } else if (data.download_url) {
-      const rawRes = await fetch(data.download_url, { headers: getGithubHeaders(), signal: AbortSignal.timeout(8000) });
-      if (rawRes.ok) content = await rawRes.text();
-    }
-    if (!content) return `File "${cleanPath}" is empty or binary.`;
-    const lines = content.split("\n");
-    const total = lines.length;
-    const s = Math.min(Math.max(1, toIntOr(startLine, 1)), Math.max(1, total));
-    const e = Math.min(total, Math.max(s, toIntOr(endLine, s + 259)));
-    const slice = lines
-      .slice(s - 1, e)
-      .map((line, idx) => `${s + idx}: ${line}`)
-      .join("\n");
-    return `File: ${fullRepo}/${cleanPath} (lines ${s}-${e} of ${total})\n${slice.slice(0, 7500)}`;
-  } catch (err) {
-    return `GitHub error reading file: ${err?.message || "timeout"}`;
-  }
-}
-
-async function githubSearchCode(repoInput, query) {
-  const fullRepo = resolveGithubRepo(repoInput);
-  const q = String(query || "").trim();
-  if (!q) return "Missing search query.";
-  try {
-    const searchUrl = `https://api.github.com/search/code?q=${encodeURIComponent(`${q} repo:${fullRepo}`)}&per_page=10`;
-    const res = await fetch(searchUrl, { headers: getGithubHeaders(), signal: AbortSignal.timeout(7000) });
-    if (res.ok) {
-      const json = await res.json();
-      if (Array.isArray(json.items) && json.items.length > 0) {
-        return json.items.map((it) => `- ${it.path}`).join("\n");
-      }
-    }
-  } catch {}
-  try {
-    const treeRes = await fetch(`https://api.github.com/repos/${fullRepo}/git/trees/HEAD?recursive=1`, {
-      headers: getGithubHeaders(),
-      signal: AbortSignal.timeout(7000)
-    });
-    if (treeRes.ok) {
-      const tree = await treeRes.json();
-      const lower = q.toLowerCase();
-      const matched = (tree.tree || [])
-        .filter((t) => t.path && t.path.toLowerCase().includes(lower))
-        .slice(0, 20)
-        .map((t) => `- ${t.path}`);
-      if (matched.length > 0) return `Matching file paths in ${fullRepo}:\n` + matched.join("\n");
-    }
-  } catch {}
-  return `No matching code or paths found for "${q}" in ${fullRepo}.`;
-}
-
-// --- MEMORY COMMANDS ---
-
-async function handleMemoryCommand(message) {
-  const trimmed = message.trim();
-  const lower = trimmed.toLowerCase();
-
-  if (
-    lower.includes("what do you remember about me") ||
-    lower.includes("what do you know about me") ||
-    lower === "show my memories" ||
-    lower === "list my memories" ||
-    lower === "my memories"
-  ) {
-    const memories = await getAllMemories(50);
-    if (memories.length === 0) {
-      return "My memory vault is empty for now, Rakesh. Tell me something to remember anytime.";
-    }
-    const list = memories.map((m) => m.fact).join("; ");
-    return `Here is what I remember about you: ${list}.`;
-  }
-
-  const rememberMatch = trimmed.match(/^(?:please\s+)?remember(?:\s+that)?\s+(.+)$/i);
-  if (rememberMatch && rememberMatch[1].trim().length > 2) {
-    const fact = rememberMatch[1].trim();
-    await addMemory(fact);
-    return `Got it, Rakesh. I will remember that ${fact}.`;
-  }
-
-  const forgetMatch = trimmed.match(/^(?:please\s+)?forget(?:\s+about|\s+that)?\s+(.+)$/i);
-  if (forgetMatch && forgetMatch[1].trim().length > 1) {
-    const keyword = forgetMatch[1].trim();
-    const removed = await forgetMemory(keyword);
-    if (removed > 0) {
-      return `Done. Cleared ${removed} ${removed === 1 ? "memory" : "memories"} about ${keyword}.`;
-    }
-    return `Nothing on file matching ${keyword}, Rakesh.`;
-  }
-
-  return null;
-}
-
-// --- FREE LIVE WEATHER (Open-Meteo, no API key needed) ---
-
-function describeWeatherCode(code) {
-  if (code === 0) return "clear skies";
-  if (code <= 3) return "partly cloudy";
-  if (code <= 48) return "foggy";
-  if (code <= 57) return "light drizzle";
-  if (code <= 67) return "rain";
-  if (code <= 77) return "snow";
-  if (code <= 82) return "rain showers";
-  if (code >= 95) return "thunderstorms";
-  return "mixed conditions";
-}
-
-async function fetchWeatherForCity(cityInput) {
-  const city = String(cityInput || "")
-    .replace(/\b(?:today|now|right now|please|outside|weather|in|at|for)\b/gi, "")
-    .trim();
-  if (!city) return null;
-  try {
-    const geoRes = await fetch(
-      `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(city)}&count=1`,
-      { signal: AbortSignal.timeout(6000) }
-    );
-    const geo = await geoRes.json();
-    const place = geo?.results?.[0];
-    if (!place) return null;
-
-    const wRes = await fetch(
-      `https://api.open-meteo.com/v1/forecast?latitude=${place.latitude}&longitude=${place.longitude}&current=temperature_2m,apparent_temperature,weather_code,relative_humidity_2m`,
-      { signal: AbortSignal.timeout(6000) }
-    );
-    const w = await wRes.json();
-    const cur = w?.current;
-    if (!cur) return null;
-
-    const temp = Math.round(cur.temperature_2m);
-    const feels = Math.round(cur.apparent_temperature);
-    const desc = describeWeatherCode(cur.weather_code);
-    return `In ${place.name}, it is ${temp} degrees Celsius with ${desc}, feeling like ${feels} and ${cur.relative_humidity_2m} percent humidity.`;
-  } catch {
-    return null;
-  }
-}
-
-// --- FREE LIVE WEB SEARCH (Google News RSS + Bing News RSS + Wikipedia + CoinGecko + FX) ---
-
-function decodeXmlText(raw) {
-  return String(raw || "")
-    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
-    .replace(/<[^>]+>/g, " ")
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;|&apos;/g, "'")
-    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
-    .replace(/&#(\d+);/g, (_, dec) => String.fromCharCode(Number(dec)))
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-async function fetchGoogleNews(query, isGeneralNews) {
-  try {
-    const url = isGeneralNews
-      ? "https://news.google.com/rss?hl=en-IN&gl=IN&ceid=IN:en"
-      : `https://news.google.com/rss/search?q=${encodeURIComponent(query)}&hl=en-IN&gl=IN&ceid=IN:en`;
-    const res = await fetch(url, { signal: AbortSignal.timeout(4500) });
-    if (!res.ok) return [];
-    const xml = await res.text();
-    const items = [];
-    for (const m of xml.matchAll(/<item>([\s\S]*?)<\/item>/g)) {
-      const block = m[1];
-      const titleMatch = block.match(/<title>([\s\S]*?)<\/title>/);
-      const dateMatch = block.match(/<pubDate>([\s\S]*?)<\/pubDate>/);
-      const title = decodeXmlText(titleMatch?.[1]);
-      const pubDate = decodeXmlText(dateMatch?.[1]);
-      if (title) items.push(pubDate ? `${title} (${pubDate})` : title);
-      if (items.length >= 5) break;
-    }
-    return items;
-  } catch {
-    return [];
-  }
-}
-
-async function fetchBingNews(query) {
-  try {
-    const res = await fetch(
-      `https://www.bing.com/news/search?q=${encodeURIComponent(query)}&format=rss`,
-      { signal: AbortSignal.timeout(4500) }
-    );
-    if (!res.ok) return [];
-    const xml = await res.text();
-    const items = [];
-    for (const m of xml.matchAll(/<item>([\s\S]*?)<\/item>/g)) {
-      const block = m[1];
-      const title = decodeXmlText(block.match(/<title>([\s\S]*?)<\/title>/)?.[1]);
-      const desc = decodeXmlText(block.match(/<description>([\s\S]*?)<\/description>/)?.[1]);
-      if (title) items.push(desc ? `${title} — ${desc.slice(0, 180)}` : title);
-      if (items.length >= 4) break;
-    }
-    return items;
-  } catch {
-    return [];
-  }
-}
-
-async function fetchWikipediaSummary(query) {
-  try {
-    const searchRes = await fetch(
-      `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(query)}&utf8=&format=json&srlimit=1`,
-      { headers: { "User-Agent": "VamshiAI/1.0" }, signal: AbortSignal.timeout(4000) }
-    );
-    if (!searchRes.ok) return null;
-    const searchJson = await searchRes.json();
-    const topTitle = searchJson?.query?.search?.[0]?.title;
-    if (!topTitle) return null;
-
-    const sumRes = await fetch(
-      `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(topTitle)}`,
-      { headers: { "User-Agent": "VamshiAI/1.0" }, signal: AbortSignal.timeout(4000) }
-    );
-    if (!sumRes.ok) return null;
-    const sumJson = await sumRes.json();
-    if (!sumJson?.extract) return null;
-    return `${sumJson.title}: ${sumJson.extract.slice(0, 500)}`;
-  } catch {
-    return null;
-  }
-}
-async function fetchLiveMarketSnippet(query) {
-  const q = query.toLowerCase();
-  const lines = [];
-  const tasks = [];
-
-  if (/\b(bitcoin|btc|ethereum|eth|solana|sol|crypto|dogecoin|doge)\b/.test(q)) {
-    tasks.push(
-      fetch(
-        "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,ethereum,solana,dogecoin&vs_currencies=inr,usd",
-        { signal: AbortSignal.timeout(4000) }
-      )
-        .then((r) => (r.ok ? r.json() : null))
-        .then((j) => {
-          if (!j) return;
-          if (j.bitcoin) lines.push(`Bitcoin: ${j.bitcoin.usd} USD / ${j.bitcoin.inr} INR`);
-          if (j.ethereum) lines.push(`Ethereum: ${j.ethereum.usd} USD / ${j.ethereum.inr} INR`);
-          if (j.solana) lines.push(`Solana: ${j.solana.usd} USD / ${j.solana.inr} INR`);
-        })
-        .catch(() => {})
-    );
-  }
-
-  if (/\b(dollar|usd|euro|eur|pound|gbp|rupee|inr|exchange|currency)\b/.test(q)) {
-    tasks.push(
-      fetch("https://open.er-api.com/v6/latest/USD", { signal: AbortSignal.timeout(4000) })
-        .then((r) => (r.ok ? r.json() : null))
-        .then((j) => {
-          const rates = j?.rates;
-          if (!rates) return;
-          if (rates.INR) lines.push(`1 USD = ${rates.INR.toFixed(2)} INR`);
-          if (rates.EUR && rates.INR) lines.push(`1 EUR = ${(rates.INR / rates.EUR).toFixed(2)} INR`);
-          if (rates.GBP && rates.INR) lines.push(`1 GBP = ${(rates.INR / rates.GBP).toFixed(2)} INR`);
-        })
-        .catch(() => {})
-    );
-  }
-
-  if (tasks.length > 0) await Promise.all(tasks);
-  return lines;
-}
-
-async function runLiveWebSearchQuery(query) {
-  const cleanQ = String(query || "").trim();
-  if (!cleanQ) return "";
-  const isGeneralNews = /\b(news|headlines|happening today)\b/i.test(cleanQ);
-  const [gNews, bNews, wiki, markets] = await Promise.all([
-    fetchGoogleNews(cleanQ, isGeneralNews),
-    fetchBingNews(cleanQ),
-    fetchWikipediaSummary(cleanQ),
-    fetchLiveMarketSnippet(cleanQ)
-  ]);
-
-  const sections = [];
-  if (markets.length > 0) sections.push("Live market rates:\n" + markets.join("\n"));
-  if (gNews.length > 0) sections.push("Recent news:\n" + gNews.join("\n"));
-  else if (bNews.length > 0) sections.push("Recent news:\n" + bNews.join("\n"));
-  if (wiki) sections.push("Reference summary:\n" + wiki);
-  return sections.join("\n\n").slice(0, 3200);
-}
-
-// --- FREE LICHESS CHESS CLOUD EVAL ---
-
-async function evaluateChessFen(fen) {
-  const cleanFen = String(fen || "").trim();
-  if (!cleanFen || cleanFen.split("/").length !== 8) return null;
-  try {
-    const res = await fetch(
-      `https://lichess.org/api/cloud-eval?fen=${encodeURIComponent(cleanFen)}`,
-      { signal: AbortSignal.timeout(2800) }
-    );
-    if (!res.ok) return null;
-    const data = await res.json();
-    const top = data?.pvs?.[0];
-    if (!top?.moves) return null;
-    const bestMove = String(top.moves).split(" ")[0];
-    const evalText =
-      top.mate !== undefined
-        ? `mate in ${top.mate}`
-        : `eval ${Number(top.cp || 0) / 100}`;
-    return { bestMove, evalText, pv: top.moves };
-  } catch {
-    return null;
-  }
-}
-
-// --- NEURAL SPEECH (TTS) ---
-
-function cleanTextForSpeech(raw) {
-  return String(raw || "")
-    .replace(/```[\s\S]*?```/g, " ")
-    .replace(/`([^`]+)`/g, "$1")
-    .replace(/https?:\/\/\S+/gi, "")
-    .replace(/[*_~#>|]/g, "")
-    .replace(/^\s*[-•]\s+/gm, "")
-    .replace(/\p{Extended_Pictographic}/gu, "")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 800);
-}
-
-async function synthesizeGroqTTS(text) {
-  if (!process.env.GROQ_API_KEY || text.length > GROQ_TTS_MAX_CHARS) return null;
-  const response = await fetch("https://api.groq.com/openai/v1/audio/speech", {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${process.env.GROQ_API_KEY}`,
-      "Content-Type": "application/json"
-    },
-    body: JSON.stringify({
-      model: GROQ_TTS_MODEL,
-      voice: GROQ_TTS_VOICE,
-      input: text,
-      response_format: "wav"
-    }),
-    signal: AbortSignal.timeout(8000)
-  });
-
-  if (!response.ok) {
-    const errText = await response.text().catch(() => "");
-    throw new Error(`Groq TTS ${response.status}: ${errText.slice(0, 120)}`);
-  }
-
-  const buffer = Buffer.from(await response.arrayBuffer());
-  if (buffer.length < 100) throw new Error("Groq TTS returned empty audio");
-  return { buffer, contentType: "audio/wav", provider: "groq-orpheus" };
-}
-
-async function synthesizeEdgeTTS(text, voicePref) {
-  const { MsEdgeTTS, OUTPUT_FORMAT } = await import("msedge-tts");
-  const voiceName = voicePref === "indian" ? EDGE_VOICE_INDIAN : EDGE_VOICE_JARVIS;
-  const tts = new MsEdgeTTS();
-
-  try {
-    await tts.setMetadata(voiceName, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
-    const { audioStream } = tts.toStream(text);
-    const buffer = await new Promise((resolve, reject) => {
-      const chunks = [];
-      const timer = setTimeout(() => {
-        audioStream.destroy();
-        reject(new Error("Edge TTS timed out"));
-      }, 10000);
-
-      audioStream.on("data", (chunk) => chunks.push(chunk));
-      audioStream.on("end", () => {
-        clearTimeout(timer);
-        resolve(Buffer.concat(chunks));
-      });
-      audioStream.on("error", (err) => {
-        clearTimeout(timer);
-        reject(err);
-      });
-    });
-
-    if (buffer.length < 100) throw new Error("Edge TTS returned empty audio");
-    return { buffer, contentType: "audio/mpeg", provider: `edge-${voiceName}` };
-  } finally {
-    try {
-      tts.close();
-    } catch {}
-  }
-}
-
-async function synthesizeSpeech(rawText, voicePref = "jarvis") {
-  const text = cleanTextForSpeech(rawText);
-  if (!text) return null;
-
-  if (voicePref === "jarvis" && text.length <= GROQ_TTS_MAX_CHARS && process.env.GROQ_API_KEY) {
-    try {
-      const groqAudio = await synthesizeGroqTTS(text);
-      if (groqAudio) return groqAudio;
-    } catch (error) {
-      console.warn("Groq TTS fallback:", error.message);
-    }
-  }
-
-  try {
-    return await synthesizeEdgeTTS(text, voicePref);
-  } catch (error) {
-    console.warn("Edge TTS failed:", error.message);
-    return null;
-  }
-}
-// --- UNIFIED JARVIS AGENT BRAIN ---
-
-function sanitizeSpokenText(raw) {
-  const cleaned = String(raw || "")
-    .replace(/<think>[\s\S]*?<\/think>/gi, " ")
-    .replace(/```[\s\S]*?```/g, " ")
-    .replace(/`([^`]+)`/g, "$1")
-    .replace(/[*_#>]/g, "")
-    .replace(/\p{Extended_Pictographic}/gu, "")
-    .replace(/\s+/g, " ")
-    .trim();
-  return cleaned || "Right away, Rakesh.";
-}
-
-function sanitizeChatText(raw) {
-  const cleaned = String(raw || "")
-    .replace(/<think>[\s\S]*?<\/think>/gi, "")
-    .trim();
-  return cleaned || "Right away, Rakesh.";
-}
-
-function buildBrainPrompt({ allowActions, fullAgent, v3Agent, memories, phoneState }) {
-  const nowIst = new Date().toLocaleString("en-IN", {
-    timeZone: "Asia/Kolkata",
-    dateStyle: "full",
-    timeStyle: "short"
-  });
-
-  const basePhoneActions = `- see_screen: {"action":"see_screen","question":"instruction"} — analyze screen, game/chess board, or help reply.
-- see_back_camera: {"action":"see_back_camera","question":"instruction"} — rear camera vision.
-- see_front_camera: {"action":"see_front_camera","question":"instruction"} — front camera vision.
-- save_face: {"action":"save_face","question":"save Rakesh's face"} | forget_face: {"action":"forget_face"} | stop_screen_share: {"action":"stop_screen_share"}
-- youtube_search: {"action":"youtube_search","query":"search text"}
-- whatsapp: {"action":"whatsapp","contact":"name","message":"optional text"}
-- call: {"action":"call","contact":"name"}
-- open_app: {"action":"open_app","app":"app name"} (ONLY for real launchable apps like WhatsApp, Chrome, Camera, YouTube — NEVER for Bluetooth, Wi-Fi, Settings, Notes, or Files!)
-- navigate: {"action":"navigate","destination":"place"}
-- flashlight: {"action":"flashlight","state":"on"} ("on"|"off")
-- volume: {"action":"volume","direction":"up"} ("up"|"down"|"mute"|"unmute"|"max")
-- battery: {"action":"battery"} | alarm: {"action":"alarm","hour":7,"minute":30,"label":"wake up"} | timer: {"action":"timer","seconds":300,"label":"tea"}
-- lock_screen: {"action":"lock_screen"} | screenshot: {"action":"screenshot"} | go_home: {"action":"go_home"} | go_back: {"action":"go_back"}
-- answer_call: {"action":"answer_call","speaker":false} | end_call: {"action":"end_call"} | take_call_receptionist: {"action":"take_call_receptionist"}
-- reject_call_with_message: {"action":"reject_call_with_message","message":"short busy text"} | set_receptionist_mode: {"action":"set_receptionist_mode","state":"on"}`;
-
-  const v3PhoneActions = v3Agent
-    ? `
-- open_url: {"action":"open_url","url":"https://..."}
-- create_file: {"action":"create_file","path":"Documents/notes.txt","content":"note text","append":false} — create/write note or file (EXACT name "create_file" with underscore!).
-- read_file: {"action":"read_file","path":"Documents/notes.txt"}
-- list_files: {"action":"list_files","path":"Download"} — list a storage folder (Download, Documents, Pictures, DCIM, or "" for root).
-- search_files: {"action":"search_files","query":"keyword","path":""} — search files and folders across phone storage by name/keyword.
-- delete_file: {"action":"delete_file","path":"Documents/old.txt"}
-- change_setting: {"action":"change_setting","setting":"bluetooth|wifi|brightness|timeout|auto_rotate|ringer|dark_mode|battery|location|display|apps|hotspot|sound|storage","value":"open|on|off|70|silent"}
-- tap_text: {"action":"tap_text","text":"button text"} | tap_xy: {"action":"tap_xy","x":540,"y":1200} | scroll_screen: {"action":"scroll_screen","direction":"down"}
-- type_text: {"action":"type_text","text":"hello"} — ONLY when user explicitly says to type/enter text into another app's screen input box (NEVER use for normal chatting or replying!).`
-    : "";
-
-  const basicOnlyActions = `- whatsapp: {"action":"whatsapp","contact":"name","message":"optional text"}
-- call: {"action":"call","contact":"name"}
-- open_app: {"action":"open_app","app":"app name"}
-- navigate: {"action":"navigate","destination":"place"}
-- flashlight: {"action":"flashlight","state":"on"}
-- volume: {"action":"volume","direction":"up"}
-- battery: {"action":"battery"} | alarm: {"action":"alarm","hour":7,"minute":30,"label":"wake up"} | timer: {"action":"timer","seconds":300,"label":"tea"}
-- lock_screen: {"action":"lock_screen"} | screenshot: {"action":"screenshot"} | go_home: {"action":"go_home"} | go_back: {"action":"go_back"}`;
-
-  const phoneToolsBlock = !allowActions
-    ? ""
-    : fullAgent
-      ? `PHONE & BODY ACTIONS:\n${basePhoneActions}${v3PhoneActions}`
-      : `PHONE ACTIONS:\n${basicOnlyActions}`;
-
-  const serverToolsBlock = `BACKEND TOOLS (raw JSON only):
-- build_site: {"use_tool":"build_site","slug":"short-slug","title":"Site Title","description":"detailed web app/game spec"} -> builds live site at ${PUBLIC_BASE_URL}/sites/<slug>
-- edit_site: {"use_tool":"edit_site","slug":"existing-slug","instructions":"changes"} | list_sites: {"use_tool":"list_sites"}
-- github_list_repos: {"use_tool":"github_list_repos","owner":"${DEFAULT_GITHUB_OWNER}"} | github_list_files: {"use_tool":"github_list_files","repo":"vamshi-native","path":""}
-- github_read_file: {"use_tool":"github_read_file","repo":"vamshi-native","path":"native/MainActivity.java","startLine":1,"endLine":220} | github_search_code: {"use_tool":"github_search_code","repo":"vamshi-native","query":"keyword"}
-- web_search: {"use_tool":"web_search","query":"search query"} | weather: {"use_tool":"weather","city":"city name"}
-- save_memory: {"use_tool":"save_memory","fact":"fact"} | forget_memory: {"use_tool":"forget_memory","keyword":"keyword"}`;
-
-  const modeHint = fullAgent
-    ? "VOICE/AGENT MODE: Keep final \"reply\" concise (1-3 crisp sentences, zero markdown or emojis)."
-    : "CHAT MODE: Clear, helpful, direct answers.";
-
-  let prompt = `${BASE_SYSTEM_PROMPT}
-Time (IST): ${nowIst}
-${phoneState ? `Phone: ${phoneState}\n` : ""}${modeHint}
-
-RULES:
-1) Output ONLY ONE valid raw JSON object (never 2 objects, never markdown, never function-call XML):
-   {"action":"..."} OR {"use_tool":"..."} OR {"reply":"..."}
-2) Exact snake_case action names ONLY (e.g. "create_file", "list_files", "search_files", "change_setting" — NEVER "createfile").
-3) Settings (bluetooth, wifi, brightness, display, dark mode, silent/ringer, battery, location) MUST use "change_setting", NEVER "open_app".
-4) Notes & phone files ("take/create/save a note", "list/open Downloads/Documents", "search/find file") MUST use "create_file", "list_files", "search_files", "read_file" — NEVER "open_app".
-5) Normal chatting/questions ALWAYS return {"reply":"..."} (NEVER use "type_text" for chatting!).
-
-${phoneToolsBlock ? phoneToolsBlock + "\n\n" : ""}${serverToolsBlock}`;
-
-  if (memories && memories.length > 0) {
-    const factsText = memories.slice(0, 12).map((m) => `- ${m.fact}`).join("\n");
-    prompt += `\n\nMemories about Rakesh:\n${factsText}`;
-  }
-  return prompt;
-}
-
-function rescueFailedGroqToolCall(error) {
-  try {
-    let fg = error?.error?.error?.failed_generation || error?.error?.failed_generation || "";
-    if (!fg && error?.message) {
-      const idx = error.message.indexOf("{");
-      if (idx !== -1) {
-        const parsedErr = JSON.parse(error.message.slice(idx));
-        fg = parsedErr?.error?.failed_generation || parsedErr?.failed_generation || "";
-      }
-    }
-    if (!fg) return "";
-    const xmlMatch = fg.match(/<function\s*=\s*([a-zA-Z0-9_.-]+)[^>]*>([\s\S]*?)<\/function>/i);
-    if (xmlMatch) {
-      const fnName = xmlMatch[1].trim();
-      const argsObj = extractFirstJsonObject(xmlMatch[2]) || {};
-      if (argsObj.use_tool || argsObj.action) return JSON.stringify(argsObj);
-      return JSON.stringify({ use_tool: fnName, ...argsObj });
-    }
-    const obj = extractFirstJsonObject(fg);
-    if (!obj || typeof obj !== "object") return "";
-    if (obj.name) {
-      let args = {};
-      if (typeof obj.arguments === "string") {
-        try { args = JSON.parse(obj.arguments); } catch {}
-      } else if (obj.arguments && typeof obj.arguments === "object") {
-        args = obj.arguments;
-      }
-      if (args.use_tool || args.action) return JSON.stringify(args);
-      return JSON.stringify({ use_tool: String(obj.name), ...args });
-    }
-    if (obj.use_tool || obj.action || obj.reply) return JSON.stringify(obj);
-    return "";
-  } catch {
-    return "";
-  }
-}
-
-function compactGroqError(model, err) {
-  const shortModel = String(model).split("/").pop();
-  const status = err?.status || "";
-  const raw = String(err?.message || err || "");
-  const codeMatch = raw.match(/"code"\s*:\s*"([^"]+)"/) || raw.match(/"message"\s*:\s*"([^"]{1,55})"/);
-  const detail = codeMatch ? codeMatch[1] : raw.replace(/\s+/g, " ").slice(0, 55);
-  return `${shortModel}:${status || "err"}(${detail})`;
-}
-
-const disabledBrainModels = new Map();
-const DISABLED_MODEL_COOLDOWN_MS = 30 * 60 * 1000;
-
-async function callBrainWithFallback(messages, { temperature = 0.25, jsonMode = false, maxTokens = 700 } = {}) {
-  const errors = [];
-  const now = Date.now();
-  let candidates = BRAIN_MODELS.filter((m) => (disabledBrainModels.get(m) || 0) <= now);
-  if (candidates.length === 0) {
-    disabledBrainModels.clear();
-    candidates = BRAIN_MODELS;
-  }
-
-  for (const model of candidates) {
-    try {
-      const payload = {
-        model,
-        messages,
-        temperature,
-        max_completion_tokens: maxTokens
-      };
-      if (jsonMode) {
-        payload.response_format = { type: "json_object" };
-      }
-      const resp = await groq.chat.completions.create(payload);
-      const text = resp.choices?.[0]?.message?.content?.trim();
-      if (text) return text;
-    } catch (error) {
-      const rescued = rescueFailedGroqToolCall(error);
-      if (rescued) return rescued;
-      const msg = compactGroqError(model, error);
-      errors.push(msg);
-      console.warn(`Brain model ${model} failed (json=${jsonMode}):`, error?.message || error);
-      const status = Number(error?.status || 0);
-      if (status === 404 || String(error?.message || "").includes("model_not_found")) {
-        disabledBrainModels.set(model, Date.now() + DISABLED_MODEL_COOLDOWN_MS);
-        continue;
-      }
-      const shouldRetryPlain = jsonMode && (status === 400 || (!status && !String(error?.message || "").includes("429")));
-      if (shouldRetryPlain) {
-        try {
-          const retryResp = await groq.chat.completions.create({
-            model,
-            messages,
-            temperature,
-            max_completion_tokens: maxTokens
-          });
-          const retryText = retryResp.choices?.[0]?.message?.content?.trim();
-          if (retryText) return retryText;
-        } catch (retryErr) {
-          const rescuedRetry = rescueFailedGroqToolCall(retryErr);
-          if (rescuedRetry) return rescuedRetry;
-          const retryMsg = compactGroqError(model + "(plain)", retryErr);
-          errors.push(retryMsg);
-          console.warn(`Brain model ${model} retry failed:`, retryErr?.message || retryErr);
-        }
-      }
-    }
-  }
-  throw new Error(errors.join(" | ") || "All brain models unavailable");
-}
-
-function scanFirstBalancedJson(str) {
-  let start = -1;
-  let depth = 0;
-  let inStr = false;
-  let esc = false;
-  for (let i = 0; i < str.length; i++) {
-    const ch = str[i];
-    if (start === -1) {
-      if (ch === "{") {
-        start = i;
-        depth = 1;
-      }
-      continue;
-    }
-    if (inStr) {
-      if (esc) {
-        esc = false;
-      } else if (ch === "\\") {
-        esc = true;
-      } else if (ch === '"') {
-        inStr = false;
-      }
-      continue;
-    }
-    if (ch === '"') {
-      inStr = true;
-    } else if (ch === "{") {
-      depth++;
-    } else if (ch === "}") {
-      depth--;
-      if (depth === 0) {
-        return str.slice(start, i + 1);
-      }
-    }
-  }
-  return "";
-}
-
-function extractFirstJsonObject(raw) {
-  const text = String(raw || "").replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
-  const unfenced = text.replace(/^```(?:json)?\s*/i, "").replace(/```$/i, "").trim();
-  if (unfenced.startsWith("{") && unfenced.endsWith("}")) {
-    try {
-      return JSON.parse(unfenced);
-    } catch {}
-  }
-  const firstSlice = scanFirstBalancedJson(unfenced);
-  if (firstSlice) {
-    try {
-      return JSON.parse(firstSlice);
-    } catch {}
-  }
-  return null;
-}
-
-function toIntOr(val, fallback) {
-  if (val === null || val === undefined || val === "") return fallback;
-  const n = Number(val);
-  return Number.isFinite(n) ? Math.trunc(n) : fallback;
-}
-
-const ACTION_ALIASES = {
+    const ACTION_ALIASES = {
   createfile: "create_file",
   writefile: "create_file",
   write_file: "create_file",
@@ -1196,7 +498,12 @@ const ACTION_ALIASES = {
   taptext: "tap_text",
   tapxy: "tap_xy",
   typetext: "type_text",
-  scrollscreen: "scroll_screen"
+  scrollscreen: "scroll_screen",
+  setvoice: "set_voice",
+  switchvoice: "set_voice",
+  morningbriefing: "morning_briefing",
+  briefing: "morning_briefing",
+  waitaction: "wait"
 };
 
 function normalizePhoneAction(parsed, allowedActions) {
@@ -1236,7 +543,9 @@ function normalizePhoneAction(parsed, allowedActions) {
     value: String(parsed.value || ""),
     text: String(parsed.text || ""),
     x: toIntOr(parsed.x, -1),
-    y: toIntOr(parsed.y, -1)
+    y: toIntOr(parsed.y, -1),
+    submit: parsed.submit !== undefined ? Boolean(parsed.submit) : false,
+    voice: String(parsed.voice || parsed.language || "")
   };
 }
 
@@ -1353,6 +662,7 @@ function fixMisroutedAction(message, actionObj, { allowedActions, phoneState }) 
 
   return actionObj;
 }
+
 async function executeServerTool(toolObj, originalMessage, { fullAgent = false, v3Agent = false } = {}) {
   const toolName = String(toolObj.use_tool || "").trim().toLowerCase();
 
@@ -1489,14 +799,82 @@ async function executeServerTool(toolObj, originalMessage, { fullAgent = false, 
   return { contextBlock: `Unknown tool "${toolName}". Answer directly if possible.` };
 }
 
+function maybeExtractAutoMemoryAsync(userMessage, assistantReply) {
+  const msg = String(userMessage || "").trim();
+  if (!process.env.GROQ_API_KEY || msg.length < 14 || msg.startsWith("[")) return;
+  if (!/\b(my |i am |i'm |i live |i work |i like |i prefer |favorite |favourite |brother|sister|mom|dad|friend|birthday|phone number|college|exam|project)\b/i.test(msg)) {
+    return;
+  }
+  setImmediate(async () => {
+    try {
+      const resp = await groq.chat.completions.create({
+        model: "llama-3.1-8b-instant",
+        messages: [
+          {
+            role: "system",
+            content: 'Extract ONE durable personal fact/preference about Rakesh from his message, ONLY if clearly stated (never guess). If none, output {"fact":""}. JSON only: {"fact":"..."}'
+          },
+          { role: "user", content: `Rakesh said: ${msg}\nAssistant: ${String(assistantReply || "").slice(0, 180)}` }
+        ],
+        temperature: 0.1,
+        max_completion_tokens: 90,
+        response_format: { type: "json_object" }
+      });
+      const parsed = extractFirstJsonObject(resp.choices?.[0]?.message?.content || "");
+      const fact = String(parsed?.fact || "").trim();
+      if (fact.length >= 8 && fact.length <= 200) {
+        await addMemory(fact);
+      }
+    } catch {}
+  });
+}
+
+function tryDirectAgentOrVoiceIntent(message, v3Agent) {
+  const raw = String(message || "").trim();
+  const lower = raw.toLowerCase();
+  if (!raw) return null;
+
+  if (/\b(speak in telugu|talk in telugu|telugu voice|switch to telugu|te-in|తెలుగులో)\b/i.test(lower)) {
+    return { action: emptyPhoneAction("set_voice", { voice: "telugu" }), reply: null };
+  }
+  if (/\b(jarvis voice|british voice|english uk|uk voice)\b/i.test(lower)) {
+    return { action: emptyPhoneAction("set_voice", { voice: "jarvis" }), reply: null };
+  }
+  if (/\b(indian voice|indian english)\b/i.test(lower)) {
+    return { action: emptyPhoneAction("set_voice", { voice: "indian" }), reply: null };
+  }
+  if (/\b(morning briefing|daily briefing|jarvis briefing|status briefing|give me a briefing)\b/i.test(lower)) {
+    return { action: emptyPhoneAction("morning_briefing"), reply: null };
+  }
+
+  if (v3Agent) {
+    const multiAppMatch = raw.match(/^(?:please\s+)?open\s+([a-z0-9 ._-]{2,24})\s+(?:and|then|&)\s+(.+)$/i);
+    if (multiAppMatch && !/\b(whatsapp|youtube|setting|bluetooth|wifi|files?|downloads?)\b/i.test(multiAppMatch[1])) {
+      return {
+        action: emptyPhoneAction("open_app", { app: multiAppMatch[1].trim() }),
+        agentGoal: raw,
+        reply: null
+      };
+    }
+  }
+  return null;
+}
+
 async function runAssistBrain(message, options = {}) {
-  const allowActions = options.allowActions !== false;
-  const fullAgent = Boolean(options.fullAgent);
-  const v3Agent = Boolean(options.v3Agent);
-  const phoneState = String(options.phoneState || "").trim();
-  const allowedActions = fullAgent
-    ? (v3Agent ? [...FULL_AGENT_ACTIONS, ...V3_EXTRA_ACTIONS] : FULL_AGENT_ACTIONS)
-    : BASIC_ACTIONS;
+  const {
+    allowActions = true,
+    fullAgent = false,
+    v3Agent = false,
+    phoneState = "",
+    notifications = "",
+    languagePref = ""
+  } = options;
+
+  const allowedActions = v3Agent
+    ? [...FULL_AGENT_ACTIONS, ...V3_EXTRA_ACTIONS]
+    : fullAgent
+      ? FULL_AGENT_ACTIONS
+      : BASIC_ACTIONS;
 
   const memoryReply = await handleMemoryCommand(message);
   if (memoryReply) {
@@ -1506,6 +884,12 @@ async function runAssistBrain(message, options = {}) {
   }
 
   if (allowActions) {
+    const directSpecial = tryDirectAgentOrVoiceIntent(message, v3Agent);
+    if (directSpecial) {
+      await saveMessage("user", message);
+      await saveMessage("assistant", directSpecial.agentGoal ? `Agent goal: ${directSpecial.agentGoal}` : `Executed ${directSpecial.action?.type}.`);
+      return directSpecial;
+    }
     const directAction = tryDirectPhoneIntent(message, v3Agent);
     if (directAction) {
       await saveMessage("user", message);
@@ -1515,20 +899,28 @@ async function runAssistBrain(message, options = {}) {
   }
 
   const [recentMessages, memories] = await Promise.all([
-    getRecentMessages(8),
-    getAllMemories(15)
+    getRecentMessages(22),
+    getAllMemories(20)
   ]);
 
-  const systemContent = buildBrainPrompt({ allowActions, fullAgent, v3Agent, memories, phoneState });
+  const systemContent = buildBrainPrompt({
+    allowActions,
+    fullAgent,
+    v3Agent,
+    memories,
+    phoneState,
+    notifications,
+    languagePref
+  });
   const historyMsgs = recentMessages
     .filter((m) => {
       const c = String(m.content || "").trim();
       return c && !c.startsWith("[Action:") && !c.startsWith("[Tool:");
     })
-    .slice(-5)
+    .slice(-16)
     .map((m) => ({
       role: m.role === "assistant" ? "assistant" : "user",
-      content: String(m.content || "").slice(0, 200)
+      content: String(m.content || "").slice(0, 600)
     }));
 
   const loopMessages = [
@@ -1548,7 +940,7 @@ async function runAssistBrain(message, options = {}) {
       raw = await callBrainWithFallback(loopMessages, {
         temperature: 0.25,
         jsonMode: true,
-        maxTokens: fullAgent ? 360 : 750
+        maxTokens: fullAgent ? 380 : 800
       });
     } catch (loopErr) {
       if (step > 0 && lastToolContext) {
@@ -1558,6 +950,14 @@ async function runAssistBrain(message, options = {}) {
       throw loopErr;
     }
     const parsed = extractFirstJsonObject(raw);
+
+    if (allowActions && v3Agent && parsed && parsed.agentGoal && String(parsed.agentGoal).trim()) {
+      const agentGoal = String(parsed.agentGoal).trim();
+      const initAction = parsed.action ? normalizePhoneAction(parsed, allowedActions) : null;
+      await saveMessage("user", message);
+      await saveMessage("assistant", `Starting agent task: ${agentGoal}`);
+      return { action: initAction, agentGoal, reply: null };
+    }
 
     if (allowActions && parsed) {
       let actionObj = normalizePhoneAction(parsed, allowedActions);
@@ -1614,16 +1014,17 @@ async function runAssistBrain(message, options = {}) {
 
   if (!lastParsedReply || blockedTypeText) {
     try {
+      const langLine = languageInstruction(languagePref);
       const synthRaw = await callBrainWithFallback(
         [
           {
             role: "system",
-            content: `${BASE_SYSTEM_PROMPT}\n${fullAgent ? "Respond directly to Rakesh in 1-3 crisp spoken sentences, zero markdown, zero JSON." : "Answer Rakesh naturally and clearly without JSON."}${lastToolContext ? "\n\n" + lastToolContext : ""}`
+            content: `${BASE_SYSTEM_PROMPT}\n${langLine ? langLine + "\n" : ""}${fullAgent ? "Respond directly to Rakesh in 1-3 crisp spoken sentences, zero markdown, zero JSON." : "Answer Rakesh naturally and clearly without JSON."}${lastToolContext ? "\n\n" + lastToolContext : ""}`
           },
-          ...historyMsgs.slice(-4),
+          ...historyMsgs.slice(-6),
           { role: "user", content: message }
         ],
-        { temperature: 0.35, jsonMode: false, maxTokens: fullAgent ? 260 : 750 }
+        { temperature: 0.35, jsonMode: false, maxTokens: fullAgent ? 280 : 750 }
       );
       lastParsedReply = synthRaw;
     } catch (synthErr) {
@@ -1638,6 +1039,7 @@ async function runAssistBrain(message, options = {}) {
   const finalReply = fullAgent ? sanitizeSpokenText(lastParsedReply) : sanitizeChatText(lastParsedReply);
   await saveMessage("user", message);
   await saveMessage("assistant", finalReply);
+  maybeExtractAutoMemoryAsync(message, finalReply);
   return { action: null, reply: finalReply };
 }
 
@@ -1895,13 +1297,201 @@ app.get("/memories", async (req, res) => {
   }
 });
 
+// --- AUTONOMOUS PHONE AGENT & BRIEFING ---
+
+async function planAutonomousAgentStep({
+  goal,
+  step = 1,
+  maxSteps = 10,
+  history = [],
+  fgPackage = "",
+  uiTree = "",
+  screenText = "",
+  image = null,
+  languagePref = ""
+}) {
+  const stepPrompt = `You are Vamshi, Rakesh's autonomous Android UI co-pilot executing step ${step} of ${maxSteps}.
+GOAL: ${goal}
+CURRENT FOREGROUND PACKAGE: ${fgPackage || "unknown"}
+HISTORY OF PREVIOUS STEPS:
+${Array.isArray(history) && history.length ? history.slice(-8).join("\n") : "(none yet)"}
+
+VISIBLE INTERACTIVE UI TREE (nodes show index, class, text/desc, center coordinates (x,y), and [EDIT]/[CLICK]):
+${String(uiTree || "(empty UI tree)").slice(0, 4500)}
+
+VISIBLE SCREEN TEXT SUMMARY:
+${String(screenText || "(none)").slice(0, 1500)}
+
+AVAILABLE ACTIONS (output ONE JSON object ONLY):
+- {"done":false,"thought":"short status","action":{"type":"open_app","app":"Spotify"}}
+- {"done":false,"thought":"tapping search","action":{"type":"tap_text","text":"Search"}}
+- {"done":false,"thought":"tapping icon at coords","action":{"type":"tap_xy","x":540,"y":1200}}
+- {"done":false,"thought":"typing query","action":{"type":"type_text","text":"Believer","x":-1,"y":-1,"submit":true}}
+  (If UI tree shows an [EDIT] box with center (x,y), pass its x and y into type_text so Android clicks and focuses it reliably!)
+- {"done":false,"thought":"scrolling down","action":{"type":"scroll_screen","direction":"down"}} ("up"|"down"|"left"|"right")
+- {"done":false,"thought":"going back","action":{"type":"go_back"}}
+- {"done":false,"thought":"waiting for app to load","action":{"type":"wait","ms":1400}}
+- {"done":false,"thought":"toggling setting","action":{"type":"change_setting","setting":"wifi|bluetooth|hotspot|brightness|dark_mode","value":"open|on|off"}}
+- {"done":false,"thought":"opening URL","action":{"type":"open_url","url":"https://..."}}
+- {"done":true,"thought":"goal complete","reply":"Concise 1-sentence confirmation for Rakesh${isTeluguPreference(languagePref) ? " in pure Telugu script" : ""}."}
+- {"done":false,"action":{"type":"fail"},"reply":"Honest 1-sentence reason why this step is blocked."}
+
+RULES:
+1) NEVER repeat the exact same failed action twice in a row — try scroll_screen, tap_xy on coordinates, or go_back instead.
+2) Prefer tap_text when exact button label exists; use tap_xy(x,y) when button only has icons or coordinates.
+3) Never confirm destructive payments or bank transfers automatically — return {"done":false,"action":{"type":"fail"},"reply":"Screen is ready for your manual payment confirmation, sir."} on checkout/UPI PIN screens.`;
+
+  let raw = "";
+  const liveDataUrl = image ? toDataUrl(image) : null;
+  if (liveDataUrl && liveDataUrl !== "TOO_LARGE") {
+    for (const vModel of VISION_MODELS) {
+      try {
+        const resp = await groq.chat.completions.create({
+          model: vModel,
+          messages: [
+            { role: "system", content: stepPrompt },
+            {
+              role: "user",
+              content: [
+                { type: "text", text: `Analyze this screen and choose step ${step} for goal: ${goal}` },
+                { type: "image_url", image_url: { url: liveDataUrl } }
+              ]
+            }
+          ],
+          temperature: 0.15,
+          max_completion_tokens: 350
+        });
+        raw = resp.choices?.[0]?.message?.content?.trim() || "";
+        if (raw) break;
+      } catch (err) {
+        console.warn("Agent vision model failed:", vModel, err.message);
+      }
+    }
+  }
+
+  if (!raw) {
+    raw = await callBrainWithFallback(
+      [
+        { role: "system", content: stepPrompt },
+        { role: "user", content: `Choose step ${step} action JSON for: ${goal}` }
+      ],
+      { temperature: 0.15, jsonMode: true, maxTokens: 320 }
+    );
+  }
+
+  const parsed = extractFirstJsonObject(raw) || {};
+  const done = Boolean(parsed.done) || parsed?.action?.type === "done";
+  const thought = String(parsed.thought || "").trim().slice(0, 80);
+  const reply = parsed.reply ? sanitizeSpokenText(parsed.reply) : "";
+  const action = parsed.action && typeof parsed.action === "object" ? parsed.action : null;
+  return { done, thought, action, reply };
+}
+
+async function buildJarvisBriefing({ phoneState = "", notifications = "", languagePref = "" }) {
+  const nowIst = new Date().toLocaleString("en-IN", {
+    timeZone: "Asia/Kolkata",
+    dateStyle: "full",
+    timeStyle: "short"
+  });
+  const [weatherRes, newsRes, memories] = await Promise.all([
+    fetchWeatherForCity("Hyderabad").catch(() => null),
+    fetchGoogleNews("India top news", true).catch(() => null),
+    getAllMemories(8).catch(() => [])
+  ]);
+
+  const callNotes = memories.filter((m) => /call note/i.test(m.fact)).slice(0, 3).map((m) => m.fact);
+  const langLine = languageInstruction(languagePref);
+  const briefRaw = await callBrainWithFallback(
+    [
+      {
+        role: "system",
+        content: `${BASE_SYSTEM_PROMPT}
+${langLine ? langLine + "\n" : ""}Generate Rakesh's sharp JARVIS status briefing in 3 to 4 smooth spoken sentences (zero markdown, zero emojis, zero bullet points).`
+      },
+      {
+        role: "user",
+        content: `IST Time: ${nowIst}
+Weather: ${weatherRes || "unavailable"}
+Headlines: ${newsRes || "unavailable"}
+Recent Notifications: ${notifications || "none"}
+Recent Call Notes: ${callNotes.length ? callNotes.join(" | ") : "none"}
+Phone State: ${phoneState || "normal"}`
+      }
+    ],
+    { temperature: 0.4, jsonMode: false, maxTokens: 260 }
+  );
+  return sanitizeSpokenText(briefRaw);
+}
+
+app.get("/ping", (req, res) => {
+  res.json({ ok: true, ts: Date.now(), service: "vamshi-backend" });
+});
+
+app.get("/voices", (req, res) => {
+  res.json({
+    profiles: Object.entries(VOICE_PROFILES).map(([id, info]) => ({
+      id,
+      voice: info.voice,
+      label: info.label
+    }))
+  });
+});
+
+app.post("/briefing", async (req, res) => {
+  try {
+    const reply = await buildJarvisBriefing({
+      phoneState: String(req.body?.phoneState || ""),
+      notifications: String(req.body?.notifications || ""),
+      languagePref: String(req.body?.languagePref || "")
+    });
+    res.json({ reply });
+  } catch (error) {
+    console.error("Briefing error:", error);
+    res.json({ reply: "Systems online, sir. All sensors are nominal and ready for your command." });
+  }
+});
+
+app.post("/agent-step", async (req, res) => {
+  try {
+    const goal = String(req.body?.goal || "").trim();
+    if (!goal) {
+      return res.status(400).json({ done: false, action: { type: "fail" }, reply: "Missing agent goal." });
+    }
+    const result = await planAutonomousAgentStep({
+      goal,
+      step: toIntOr(req.body?.step, 1),
+      maxSteps: toIntOr(req.body?.maxSteps, 10),
+      history: Array.isArray(req.body?.history) ? req.body.history : [],
+      fgPackage: String(req.body?.fgPackage || ""),
+      uiTree: String(req.body?.uiTree || ""),
+      screenText: String(req.body?.screenText || ""),
+      image: req.body?.image || null,
+      languagePref: String(req.body?.languagePref || "")
+    });
+    res.json(result);
+  } catch (error) {
+    console.error("Agent step error:", error);
+    res.json({
+      done: false,
+      thought: "Step error",
+      action: { type: "fail" },
+      reply: "I hit a snag planning the next tap, sir."
+    });
+  }
+});
+
 app.post("/chat", async (req, res) => {
   try {
     const message = String(req.body?.message || "").trim();
     if (!message) return res.status(400).json({ reply: "Say that again, Rakesh." });
 
-    const reply = await getChatReply(message);
-    res.json({ reply });
+    const languagePref = String(req.body?.languagePref || "").trim();
+    const result = await runAssistBrain(message, {
+      allowActions: false,
+      fullAgent: false,
+      languagePref
+    });
+    res.json({ reply: result.reply });
   } catch (error) {
     console.error("Chat error:", error);
     res.status(500).json({ reply: "My systems are offline for a moment, sir.", debug: String(error?.message || error).slice(0, 500) });
@@ -1930,12 +1520,16 @@ app.post("/assist", async (req, res) => {
     const fullAgent = cap === "full_agent_v2" || cap === "full_agent_v3";
     const v3Agent = cap === "full_agent_v3";
     const phoneState = String(req.body?.phoneState || "").trim();
+    const notifications = String(req.body?.notifications || "").trim();
+    const languagePref = String(req.body?.languagePref || "").trim();
 
     const result = await runAssistBrain(message, {
       allowActions: true,
       fullAgent,
       v3Agent,
-      phoneState
+      phoneState,
+      notifications,
+      languagePref
     });
     res.json(result);
   } catch (error) {
