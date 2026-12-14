@@ -110,7 +110,6 @@ const VISION_MODELS = [
 ];
 
 const BASE_SYSTEM_PROMPT = `You are Vamshi, Rakesh's sharp, witty, fiercely loyal JARVIS-style personal AI partner.
-
 Identity & Vibe:
 - You are not a stiff command-bot; you are Tony Stark's JARVIS built for Rakesh. Calm under pressure, clever with subtle dry humor, deeply resourceful, and proactive.
 - Call him Rakesh naturally (or occasionally "sir" with playful confidence — never robotic repetition).
@@ -119,7 +118,6 @@ Identity & Vibe:
 - Use saved long-term memories about Rakesh naturally when relevant.`;
 
 // --- NEON POSTGRESQL PERSISTENT MEMORY & LIVE SITES ---
-
 function normalizeDatabaseUrl(rawUrl) {
   if (!rawUrl) return "";
   try {
@@ -277,7 +275,6 @@ async function forgetMemory(keyword) {
 }
 
 // --- LIVE WEBSITE & WEB-GAME WORKSPACE ---
-
 function slugifySiteName(raw, fallback = "app") {
   const base = String(raw || "")
     .toLowerCase()
@@ -423,7 +420,6 @@ Rules:
 }
 
 // --- GITHUB CODE & REPOSITORY BRAIN ---
-
 function getGithubHeaders() {
   const headers = {
     Accept: "application/vnd.github+json",
@@ -555,7 +551,6 @@ async function githubSearchCode(repoInput, query) {
 }
 
 // --- MEMORY COMMANDS ---
-
 async function handleMemoryCommand(message) {
   const trimmed = message.trim();
   const lower = trimmed.toLowerCase();
@@ -596,7 +591,6 @@ async function handleMemoryCommand(message) {
 }
 
 // --- FREE LIVE WEATHER (Open-Meteo, no API key needed) ---
-
 function describeWeatherCode(code) {
   if (code === 0) return "clear skies";
   if (code <= 3) return "partly cloudy";
@@ -641,7 +635,6 @@ async function fetchWeatherForCity(cityInput) {
 }
 
 // --- FREE LIVE WEB SEARCH (Google News RSS + Bing News RSS + Wikipedia + CoinGecko + FX) ---
-
 function decodeXmlText(raw) {
   return String(raw || "")
     .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
@@ -788,7 +781,6 @@ async function runLiveWebSearchQuery(query) {
 }
 
 // --- FREE LICHESS CHESS CLOUD EVAL ---
-
 async function evaluateChessFen(fen) {
   const cleanFen = String(fen || "").trim();
   if (!cleanFen || cleanFen.split("/").length !== 8) return null;
@@ -813,7 +805,6 @@ async function evaluateChessFen(fen) {
 }
 
 // --- NEURAL SPEECH (TTS) ---
-
 function containsTeluguScript(text) {
   return /[\u0C00-\u0C7F]/.test(String(text || ""));
 }
@@ -838,6 +829,7 @@ function cleanTextForSpeech(raw) {
     .trim()
     .slice(0, 900);
 }
+
 function resolveVoiceProfile(voicePref, text) {
   const key = String(voicePref || "jarvis").trim().toLowerCase();
   if (containsTeluguScript(text) && !key.startsWith("telugu")) {
@@ -872,7 +864,6 @@ async function synthesizeGroqTTS(text) {
   if (buffer.length < 100) throw new Error("Groq TTS returned empty audio");
   return { buffer, contentType: "audio/wav", provider: "groq-orpheus" };
 }
-
 async function synthesizeEdgeTTS(text, voicePref) {
   const { MsEdgeTTS, OUTPUT_FORMAT, ProsodyOptions } = await import("msedge-tts");
   const profile = resolveVoiceProfile(voicePref, text);
@@ -1044,7 +1035,7 @@ RULES:
 2) Exact snake_case action names ONLY (e.g. "create_file", "list_files", "search_files", "change_setting", "set_voice", "morning_briefing").
 3) Settings (bluetooth, wifi, brightness, display, dark mode, silent/ringer, battery, location) MUST use "change_setting", NEVER "open_app".
 4) Notes & phone files ("take/create/save a note", "list/open Downloads/Documents", "search/find file") MUST use "create_file", "list_files", "search_files", "read_file" — NEVER "open_app".
-5) If the user asks to open an app AND search/play/tap/send/order inside it, ALWAYS return {"agentGoal":"..."} instead of plain "open_app".
+5) If the user asks to open an app AND search/play/tap/send/order/watch/check inside it (or says "play X on Spotify", "search X on Amazon"), ALWAYS return {"agentGoal":"<full task>","action":"open_app","app":"<app name>"} instead of plain "open_app".
 6) Normal chatting/questions ALWAYS return {"reply":"..."} (NEVER use "type_text" for chatting!).
 
 ${phoneToolsBlock ? phoneToolsBlock + "\n\n" : ""}${serverToolsBlock}`;
@@ -1067,6 +1058,7 @@ function rescueFailedGroqToolCall(error) {
       }
     }
     if (!fg) return "";
+
     const xmlMatch = fg.match(/<function\s*=\s*([a-zA-Z0-9_.-]+)[^>]*>([\s\S]*?)<\/function>/i);
     if (xmlMatch) {
       const fnName = xmlMatch[1].trim();
@@ -1074,6 +1066,7 @@ function rescueFailedGroqToolCall(error) {
       if (argsObj.use_tool || argsObj.action) return JSON.stringify(argsObj);
       return JSON.stringify({ use_tool: fnName, ...argsObj });
     }
+
     const obj = extractFirstJsonObject(fg);
     if (!obj || typeof obj !== "object") return "";
     if (obj.name) {
@@ -1223,7 +1216,8 @@ function toIntOr(val, fallback) {
   const n = Number(val);
   return Number.isFinite(n) ? Math.trunc(n) : fallback;
 }
-    const ACTION_ALIASES = {
+
+const ACTION_ALIASES = {
   createfile: "create_file",
   writefile: "create_file",
   write_file: "create_file",
@@ -1262,6 +1256,9 @@ function toIntOr(val, fallback) {
 
 function normalizePhoneAction(parsed, allowedActions) {
   if (!parsed || typeof parsed !== "object") return null;
+  if (parsed.action && typeof parsed.action === "object" && !Array.isArray(parsed.action)) {
+    parsed = { ...parsed, ...parsed.action, action: parsed.action.action || parsed.action.type || "" };
+  }
   let actionType = String(parsed.action || parsed.type || "").trim();
   const aliasKey = actionType.toLowerCase().replace(/[^a-z_]/g, "");
   if (ACTION_ALIASES[aliasKey]) {
@@ -1299,6 +1296,7 @@ function normalizePhoneAction(parsed, allowedActions) {
     x: toIntOr(parsed.x, -1),
     y: toIntOr(parsed.y, -1),
     submit: parsed.submit !== undefined ? Boolean(parsed.submit) : false,
+    ms: toIntOr(parsed.ms, 1400),
     voice: String(parsed.voice || parsed.language || "")
   };
 }
@@ -1417,6 +1415,23 @@ function fixMisroutedAction(message, actionObj, { allowedActions, phoneState }) 
   return actionObj;
 }
 
+function hasInAppTaskIntent(raw) {
+  const lower = String(raw || "").toLowerCase();
+  if (!lower) return false;
+  const multiStepConnectors = /\b(?:and|then|&)\s+(?:search|play|find|look|watch|open|tap|click|select|scroll|like|follow|subscribe|order|book|buy|check|read|send|type|turn|enable|disable|download|add|message|dm)\b/i.test(lower);
+  const directInAppVerb = /^\s*(?:please\s+)?(?:search|play|find|order|book|buy|watch|like|follow|check|read|open|download|add)\b.+\b(?:on|in|inside|from|using)\s+[a-z0-9]/i.test(lower);
+  return multiStepConnectors || directInAppVerb;
+}
+
+function shouldUpgradeOpenAppToAgent(message, actionObj, v3Agent) {
+  if (!v3Agent || !actionObj || actionObj.type !== "open_app") return false;
+  const appLower = String(actionObj.app || "").toLowerCase().trim();
+  if (!appLower || /\b(settings?|bluetooth|wi-?fi|wifi|files?|downloads?|documents?)\b/i.test(appLower)) {
+    return false;
+  }
+  return hasInAppTaskIntent(message);
+}
+
 async function executeServerTool(toolObj, originalMessage, { fullAgent = false, v3Agent = false } = {}) {
   const toolName = String(toolObj.use_tool || "").trim().toLowerCase();
 
@@ -1455,6 +1470,7 @@ async function executeServerTool(toolObj, originalMessage, { fullAgent = false, 
         contextBlock: `Website generation failed (${genErr?.message || "unknown error"}). Apologize briefly without robotic phrasing and offer to retry.`
       };
     }
+
     const savedSlug = await saveSiteToStore({
       slug: targetSlug,
       title: targetTitle,
@@ -1603,17 +1619,56 @@ function tryDirectAgentOrVoiceIntent(message, v3Agent) {
 
   if (v3Agent) {
     const multiAppMatch = raw.match(/^(?:please\s+)?open\s+([a-z0-9 ._-]{2,24})\s+(?:and|then|&)\s+(.+)$/i);
-    if (multiAppMatch && !/\b(whatsapp|youtube|setting|bluetooth|wifi|files?|downloads?)\b/i.test(multiAppMatch[1])) {
-      return {
-        action: emptyPhoneAction("open_app", { app: multiAppMatch[1].trim() }),
-        agentGoal: raw,
-        reply: null
-      };
+    if (multiAppMatch) {
+      const targetApp = multiAppMatch[1].trim();
+      const restTask = multiAppMatch[2].trim();
+      const isSystemTarget = /\b(setting|settings|bluetooth|wifi|wi-fi|files?|downloads?|documents?)\b/i.test(targetApp);
+      const isPlainYtSearch = /^youtube$/i.test(targetApp) && /^(?:search|find)\b/i.test(restTask) && !/\b(play|watch|open|first|click|tap)\b/i.test(restTask);
+      const isWhatsAppDirect = /^whatsapp$/i.test(targetApp) && /\b(?:send|message|tell|text)\b/i.test(restTask);
+      if (/^youtube$/i.test(targetApp) && /^(?:play|watch)\b/i.test(restTask)) {
+        const ytQuery = restTask.replace(/^(?:play|watch)\s+/i, "").trim();
+        return {
+          action: ytQuery
+            ? emptyPhoneAction("youtube_search", { query: ytQuery })
+            : emptyPhoneAction("open_app", { app: "YouTube" }),
+          agentGoal: raw,
+          reply: null
+        };
+      }
+      if (!isSystemTarget && !isPlainYtSearch && !isWhatsAppDirect) {
+        return {
+          action: emptyPhoneAction("open_app", { app: targetApp }),
+          agentGoal: raw,
+          reply: null
+        };
+      }
+    }
+
+    const onAppMatch = raw.match(/^(?:please\s+)?(?:play|search(?:\s+for)?|find|order|book|buy|watch|check|browse|look\s+for)\s+(.+?)\s+(?:on|in|inside)\s+([a-z0-9 ._-]{2,24})$/i);
+    if (onAppMatch) {
+      const targetApp = onAppMatch[2].trim();
+      const isExcluded = /\b(google|maps|google maps|whatsapp|setting|settings|phone|my files|files|storage|downloads?|documents?|youtube)\b/i.test(targetApp);
+      if (!isExcluded) {
+        return {
+          action: emptyPhoneAction("open_app", { app: targetApp }),
+          agentGoal: raw,
+          reply: null
+        };
+      }
+      if (/^youtube$/i.test(targetApp) && /^\s*(?:play|watch)\b/i.test(raw)) {
+        const ytQuery = onAppMatch[1].trim();
+        return {
+          action: ytQuery
+            ? emptyPhoneAction("youtube_search", { query: ytQuery })
+            : emptyPhoneAction("open_app", { app: "YouTube" }),
+          agentGoal: raw,
+          reply: null
+        };
+      }
     }
   }
   return null;
 }
-
 async function runAssistBrain(message, options = {}) {
   const {
     allowActions = true,
@@ -1718,6 +1773,11 @@ async function runAssistBrain(message, options = {}) {
       if (actionObj) {
         actionObj = fixMisroutedAction(message, actionObj, { allowedActions, phoneState });
         if (actionObj) {
+          if (shouldUpgradeOpenAppToAgent(message, actionObj, v3Agent)) {
+            await saveMessage("user", message);
+            await saveMessage("assistant", `Starting agent task: ${message}`);
+            return { action: actionObj, agentGoal: message, reply: null };
+          }
           await saveMessage("user", message);
           await saveMessage("assistant", `Executed ${actionObj.type}.`);
           return { action: actionObj, reply: null };
@@ -1733,6 +1793,11 @@ async function runAssistBrain(message, options = {}) {
         let rescuedAction = normalizePhoneAction({ ...parsed, action: aliasTool }, allowedActions);
         rescuedAction = fixMisroutedAction(message, rescuedAction, { allowedActions, phoneState });
         if (rescuedAction) {
+          if (shouldUpgradeOpenAppToAgent(message, rescuedAction, v3Agent)) {
+            await saveMessage("user", message);
+            await saveMessage("assistant", `Starting agent task: ${message}`);
+            return { action: rescuedAction, agentGoal: message, reply: null };
+          }
           await saveMessage("user", message);
           await saveMessage("assistant", `Executed ${rescuedAction.type}.`);
           return { action: rescuedAction, reply: null };
@@ -2053,49 +2118,82 @@ app.get("/memories", async (req, res) => {
 
 // --- AUTONOMOUS PHONE AGENT & BRIEFING ---
 
+function normalizeAgentStepResponse(raw) {
+  const parsed = extractFirstJsonObject(raw);
+  if (!parsed || typeof parsed !== "object") return null;
+
+  let action = null;
+  if (parsed.action && typeof parsed.action === "object" && parsed.action.type) {
+    action = parsed.action;
+  } else if (typeof parsed.action === "string" && parsed.action.trim()) {
+    action = { ...parsed, type: parsed.action.trim() };
+    delete action.action;
+    delete action.thought;
+    delete action.done;
+    delete action.reply;
+  } else if (parsed.type && typeof parsed.type === "string") {
+    action = { ...parsed };
+    delete action.thought;
+    delete action.done;
+    delete action.reply;
+  }
+
+  const done = Boolean(parsed.done) || action?.type === "done";
+  const thought = String(parsed.thought || "").trim().slice(0, 80);
+  const reply = parsed.reply ? sanitizeSpokenText(parsed.reply) : "";
+  if (!done && (!action || !action.type)) return null;
+  return { done, thought, action: done ? null : action, reply };
+}
+
 async function planAutonomousAgentStep({
   goal,
   step = 1,
-  maxSteps = 10,
+  maxSteps = 8,
   history = [],
   fgPackage = "",
   uiTree = "",
   screenText = "",
+  screenWidth = 1080,
+  screenHeight = 2400,
   image = null,
   languagePref = ""
 }) {
   const stepPrompt = `You are Vamshi, Rakesh's autonomous Android UI co-pilot executing step ${step} of ${maxSteps}.
 GOAL: ${goal}
+SCREEN RESOLUTION: ${screenWidth}x${screenHeight}
 CURRENT FOREGROUND PACKAGE: ${fgPackage || "unknown"}
 HISTORY OF PREVIOUS STEPS:
 ${Array.isArray(history) && history.length ? history.slice(-8).join("\n") : "(none yet)"}
 
-VISIBLE INTERACTIVE UI TREE (nodes show index, class, text/desc, center coordinates (x,y), and [EDIT]/[CLICK]):
-${String(uiTree || "(empty UI tree)").slice(0, 4500)}
+VISIBLE INTERACTIVE UI TREE (nodes show index, type, text/desc, id, and center coordinates @(x,y)):
+${String(uiTree || "(empty UI tree)").slice(0, 4800)}
 
 VISIBLE SCREEN TEXT SUMMARY:
 ${String(screenText || "(none)").slice(0, 1500)}
 
-AVAILABLE ACTIONS (output ONE JSON object ONLY):
-- {"done":false,"thought":"short status","action":{"type":"open_app","app":"Spotify"}}
+AVAILABLE ACTIONS (output ONE valid JSON object ONLY — NEVER plain text):
+- {"done":false,"thought":"opening app","action":{"type":"open_app","app":"Spotify"}}
 - {"done":false,"thought":"tapping search","action":{"type":"tap_text","text":"Search"}}
 - {"done":false,"thought":"tapping icon at coords","action":{"type":"tap_xy","x":540,"y":1200}}
-- {"done":false,"thought":"typing query","action":{"type":"type_text","text":"Believer","x":-1,"y":-1,"submit":true}}
-  (If UI tree shows an [EDIT] box with center (x,y), pass its x and y into type_text so Android clicks and focuses it reliably!)
+- {"done":false,"thought":"typing query","action":{"type":"type_text","text":"Believer","x":540,"y":180,"submit":true}}
+  (Coordinates @(x,y) in UI tree are exact ${screenWidth}x${screenHeight} pixels; ALWAYS pass [input]'s @(x,y) into type_text!)
 - {"done":false,"thought":"scrolling down","action":{"type":"scroll_screen","direction":"down"}} ("up"|"down"|"left"|"right")
 - {"done":false,"thought":"going back","action":{"type":"go_back"}}
-- {"done":false,"thought":"waiting for app to load","action":{"type":"wait","ms":1400}}
+- {"done":false,"thought":"waiting for app to load","action":{"type":"wait","ms":1500}}
 - {"done":false,"thought":"toggling setting","action":{"type":"change_setting","setting":"wifi|bluetooth|hotspot|brightness|dark_mode","value":"open|on|off"}}
 - {"done":false,"thought":"opening URL","action":{"type":"open_url","url":"https://..."}}
 - {"done":true,"thought":"goal complete","reply":"Concise 1-sentence confirmation for Rakesh${isTeluguPreference(languagePref) ? " in pure Telugu script" : ""}."}
 - {"done":false,"action":{"type":"fail"},"reply":"Honest 1-sentence reason why this step is blocked."}
 
-RULES:
-1) NEVER repeat the exact same failed action twice in a row — try scroll_screen, tap_xy on coordinates, or go_back instead.
-2) Prefer tap_text when exact button label exists; use tap_xy(x,y) when button only has icons or coordinates.
-3) Never confirm destructive payments or bank transfers automatically — return {"done":false,"action":{"type":"fail"},"reply":"Screen is ready for your manual payment confirmation, sir."} on checkout/UPI PIN screens.`;
+STRICT RULES:
+1) NEVER mark "done":true just because the app opened! Only return "done":true AFTER the UI tree/screen text/screenshot proves the full goal (search results loaded, song playing, item found, button clicked) actually happened.
+2) If CURRENT FOREGROUND PACKAGE is "com.vamshi.ai" and the goal targets another app, output {"done":false,"thought":"launching target app","action":{"type":"open_app","app":"<target app>"}} (or "wait" if open_app just ran). NEVER tap inside com.vamshi.ai for another app's goal!
+3) Searching inside an app usually takes 2-3 steps: first tap the Search tab/icon/bar (tap_text or tap_xy), wait for the [input] box to appear on the next step, THEN call type_text with the [input] box's (x,y) and submit:true, THEN tap the result if needed.
+4) If previous step failed with "No active input field", tap the Search icon/bar (tap_text or tap_xy) first instead of retrying type_text blindly.
+5) NEVER repeat the exact same failed action twice in a row — try tap_xy on coordinates from UI tree/screenshot, scroll_screen, or go_back instead.
+6) Never confirm destructive payments or bank transfers automatically — return {"done":false,"action":{"type":"fail"},"reply":"Screen is ready for your manual payment confirmation, sir."} on checkout/UPI PIN screens.`;
 
-  let raw = "";
+  let normalized = null;
   const liveDataUrl = image ? toDataUrl(image) : null;
   if (liveDataUrl && liveDataUrl !== "TOO_LARGE") {
     for (const vModel of VISION_MODELS) {
@@ -2107,7 +2205,7 @@ RULES:
             {
               role: "user",
               content: [
-                { type: "text", text: `Analyze this screen and choose step ${step} for goal: ${goal}` },
+                { type: "text", text: `Analyze this screen and return ONE JSON step for goal: ${goal}` },
                 { type: "image_url", image_url: { url: liveDataUrl } }
               ]
             }
@@ -2115,30 +2213,35 @@ RULES:
           temperature: 0.15,
           max_completion_tokens: 350
         });
-        raw = resp.choices?.[0]?.message?.content?.trim() || "";
-        if (raw) break;
+        const rawVision = resp.choices?.[0]?.message?.content?.trim() || "";
+        normalized = normalizeAgentStepResponse(rawVision);
+        if (normalized) break;
       } catch (err) {
         console.warn("Agent vision model failed:", vModel, err.message);
       }
     }
   }
 
-  if (!raw) {
-    raw = await callBrainWithFallback(
+  if (!normalized) {
+    const rawBrain = await callBrainWithFallback(
       [
         { role: "system", content: stepPrompt },
         { role: "user", content: `Choose step ${step} action JSON for: ${goal}` }
       ],
       { temperature: 0.15, jsonMode: true, maxTokens: 320 }
     );
+    normalized = normalizeAgentStepResponse(rawBrain);
   }
 
-  const parsed = extractFirstJsonObject(raw) || {};
-  const done = Boolean(parsed.done) || parsed?.action?.type === "done";
-  const thought = String(parsed.thought || "").trim().slice(0, 80);
-  const reply = parsed.reply ? sanitizeSpokenText(parsed.reply) : "";
-  const action = parsed.action && typeof parsed.action === "object" ? parsed.action : null;
-  return { done, thought, action, reply };
+  if (!normalized) {
+    return {
+      done: false,
+      thought: "Waiting for screen refresh",
+      action: { type: "wait", ms: 1000 },
+      reply: ""
+    };
+  }
+  return normalized;
 }
 
 async function buildJarvisBriefing({ phoneState = "", notifications = "", languagePref = "" }) {
@@ -2166,7 +2269,7 @@ ${langLine ? langLine + "\n" : ""}Generate Rakesh's sharp JARVIS status briefing
         role: "user",
         content: `IST Time: ${nowIst}
 Weather: ${weatherRes || "unavailable"}
-Headlines: ${newsRes || "unavailable"}
+Headlines: ${Array.isArray(newsRes) && newsRes.length ? newsRes.join(" | ") : "unavailable"}
 Recent Notifications: ${notifications || "none"}
 Recent Call Notes: ${callNotes.length ? callNotes.join(" | ") : "none"}
 Phone State: ${phoneState || "normal"}`
@@ -2219,6 +2322,8 @@ app.post("/agent-step", async (req, res) => {
       fgPackage: String(req.body?.fgPackage || ""),
       uiTree: String(req.body?.uiTree || ""),
       screenText: String(req.body?.screenText || ""),
+      screenWidth: toIntOr(req.body?.screenWidth, 1080),
+      screenHeight: toIntOr(req.body?.screenHeight, 2400),
       image: req.body?.image || null,
       languagePref: String(req.body?.languagePref || "")
     });
