@@ -12,7 +12,7 @@ const app = express();
 app.use(cors());
 app.use(express.json({ limit: "20mb" }));
 
-const groq = new Groq({ apiKey: process.env.GROQ_API_KEY, maxRetries: 0, timeout: 15000 });
+const groq = new Groq({ apiKey: process.env.GROQ_API_KEY, maxRetries: 0, timeout: 12000 });
 
 const PUBLIC_BASE_URL = (
   process.env.RENDER_EXTERNAL_URL || "https://vamshi-backend-y6ja.onrender.com"
@@ -24,15 +24,15 @@ const DEFAULT_GITHUB_OWNER = (
 
 const BRAIN_MODELS = [
   "llama-3.3-70b-versatile",
-  "openai/gpt-oss-120b",
-  "qwen/qwen3.8-27b",
+  "meta-llama/llama-4-scout-17b-16e-instruct",
   "openai/gpt-oss-20b",
-  "llama-3.1-8b-instant"
+  "llama-3.1-8b-instant",
+  "openai/gpt-oss-120b"
 ];
 
 const CODE_MODELS = [
   "llama-3.3-70b-versatile",
-  "qwen/qwen3.8-27b",
+  "meta-llama/llama-4-scout-17b-16e-instruct",
   "openai/gpt-oss-120b",
   "openai/gpt-oss-20b"
 ];
@@ -98,18 +98,19 @@ const V3_EXTRA_ACTIONS = [
   "scroll_screen",
   "wait",
   "set_voice",
-  "morning_briefing"
+  "morning_briefing",
+  "youtube_play_first"
 ];
 
 const ALLOWED_MIME_TYPES = ["image/jpeg", "image/png", "image/webp"];
 
 const VISION_MODELS = [
   "meta-llama/llama-4-scout-17b-16e-instruct",
-  "meta-llama/llama-4-maverick-17b-16e-instruct",
-  "qwen/qwen3.8-27b"
+  "meta-llama/llama-4-maverick-17b-16e-instruct"
 ];
 
 const BASE_SYSTEM_PROMPT = `You are Vamshi, Rakesh's sharp, witty, fiercely loyal JARVIS-style personal AI partner.
+
 Identity & Vibe:
 - You are not a stiff command-bot; you are Tony Stark's JARVIS built for Rakesh. Calm under pressure, clever with subtle dry humor, deeply resourceful, and proactive.
 - Call him Rakesh naturally (or occasionally "sir" with playful confidence — never robotic repetition).
@@ -118,6 +119,7 @@ Identity & Vibe:
 - Use saved long-term memories about Rakesh naturally when relevant.`;
 
 // --- NEON POSTGRESQL PERSISTENT MEMORY & LIVE SITES ---
+
 function normalizeDatabaseUrl(rawUrl) {
   if (!rawUrl) return "";
   try {
@@ -275,6 +277,7 @@ async function forgetMemory(keyword) {
 }
 
 // --- LIVE WEBSITE & WEB-GAME WORKSPACE ---
+
 function slugifySiteName(raw, fallback = "app") {
   const base = String(raw || "")
     .toLowerCase()
@@ -412,6 +415,7 @@ Rules:
     ],
     6000
   );
+
   const cleaned = cleanGeneratedHtml(raw);
   if (!/<html|<body|<script|<style/i.test(cleaned)) {
     throw new Error("Generated website was incomplete");
@@ -420,6 +424,7 @@ Rules:
 }
 
 // --- GITHUB CODE & REPOSITORY BRAIN ---
+
 function getGithubHeaders() {
   const headers = {
     Accept: "application/vnd.github+json",
@@ -551,6 +556,7 @@ async function githubSearchCode(repoInput, query) {
 }
 
 // --- MEMORY COMMANDS ---
+
 async function handleMemoryCommand(message) {
   const trimmed = message.trim();
   const lower = trimmed.toLowerCase();
@@ -591,6 +597,7 @@ async function handleMemoryCommand(message) {
 }
 
 // --- FREE LIVE WEATHER (Open-Meteo, no API key needed) ---
+
 function describeWeatherCode(code) {
   if (code === 0) return "clear skies";
   if (code <= 3) return "partly cloudy";
@@ -624,7 +631,6 @@ async function fetchWeatherForCity(cityInput) {
     const w = await wRes.json();
     const cur = w?.current;
     if (!cur) return null;
-
     const temp = Math.round(cur.temperature_2m);
     const feels = Math.round(cur.apparent_temperature);
     const desc = describeWeatherCode(cur.weather_code);
@@ -635,10 +641,11 @@ async function fetchWeatherForCity(cityInput) {
 }
 
 // --- FREE LIVE WEB SEARCH (Google News RSS + Bing News RSS + Wikipedia + CoinGecko + FX) ---
+
 function decodeXmlText(raw) {
   return String(raw || "")
     .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
-    .replace(/<[^>]+>/g, " ")
+  .replace(/<[^>]+>/g, " ")
     .replace(/&amp;/g, "&")
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
@@ -706,7 +713,6 @@ async function fetchWikipediaSummary(query) {
     const searchJson = await searchRes.json();
     const topTitle = searchJson?.query?.search?.[0]?.title;
     if (!topTitle) return null;
-
     const sumRes = await fetch(
       `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(topTitle)}`,
       { headers: { "User-Agent": "VamshiAI/1.0" }, signal: AbortSignal.timeout(4000) }
@@ -781,6 +787,7 @@ async function runLiveWebSearchQuery(query) {
 }
 
 // --- FREE LICHESS CHESS CLOUD EVAL ---
+
 async function evaluateChessFen(fen) {
   const cleanFen = String(fen || "").trim();
   if (!cleanFen || cleanFen.split("/").length !== 8) return null;
@@ -805,6 +812,7 @@ async function evaluateChessFen(fen) {
 }
 
 // --- NEURAL SPEECH (TTS) ---
+
 function containsTeluguScript(text) {
   return /[\u0C00-\u0C7F]/.test(String(text || ""));
 }
@@ -854,16 +862,15 @@ async function synthesizeGroqTTS(text) {
     }),
     signal: AbortSignal.timeout(8000)
   });
-
   if (!response.ok) {
     const errText = await response.text().catch(() => "");
     throw new Error(`Groq TTS ${response.status}: ${errText.slice(0, 120)}`);
   }
-
   const buffer = Buffer.from(await response.arrayBuffer());
   if (buffer.length < 100) throw new Error("Groq TTS returned empty audio");
   return { buffer, contentType: "audio/wav", provider: "groq-orpheus" };
 }
+
 async function synthesizeEdgeTTS(text, voicePref) {
   const { MsEdgeTTS, OUTPUT_FORMAT, ProsodyOptions } = await import("msedge-tts");
   const profile = resolveVoiceProfile(voicePref, text);
@@ -877,13 +884,13 @@ async function synthesizeEdgeTTS(text, voicePref) {
     prosody.rate = profile.rate;
     prosody.pitch = profile.pitch;
     const { audioStream } = tts.toStream(safeText, prosody);
+
     const buffer = await new Promise((resolve, reject) => {
       const chunks = [];
       const timer = setTimeout(() => {
         audioStream.destroy();
         reject(new Error("Edge TTS timed out"));
       }, 11000);
-
       audioStream.on("data", (chunk) => chunks.push(chunk));
       audioStream.on("end", () => {
         clearTimeout(timer);
@@ -907,13 +914,11 @@ async function synthesizeEdgeTTS(text, voicePref) {
 async function synthesizeSpeech(rawText, voicePref = "jarvis") {
   const text = cleanTextForSpeech(rawText);
   if (!text) return null;
-
   try {
     return await synthesizeEdgeTTS(text, voicePref);
   } catch (error) {
     console.warn("Edge TTS failed:", error.message);
   }
-
   if (!containsTeluguScript(text) && !String(voicePref).startsWith("telugu")
       && text.length <= GROQ_TTS_MAX_CHARS && process.env.GROQ_API_KEY) {
     try {
@@ -1128,8 +1133,13 @@ async function callBrainWithFallback(messages, { temperature = 0.25, jsonMode = 
       errors.push(msg);
       console.warn(`Brain model ${model} failed (json=${jsonMode}):`, error?.message || error);
       const status = Number(error?.status || 0);
-      if (status === 404 || String(error?.message || "").includes("model_not_found")) {
+      const errText = String(error?.message || "");
+      if (status === 404 || errText.includes("model_not_found")) {
         disabledBrainModels.set(model, Date.now() + DISABLED_MODEL_COOLDOWN_MS);
+        continue;
+      }
+      if (status === 429 || errText.includes("rate_limit")) {
+        disabledBrainModels.set(model, Date.now() + 18000);
         continue;
       }
       const shouldRetryPlain = jsonMode && (status === 400 || (!status && !String(error?.message || "").includes("429")));
@@ -1367,6 +1377,12 @@ function fixMisroutedAction(message, actionObj, { allowedActions, phoneState }) 
 
   if (actionObj.type === "open_app") {
     const appLower = String(actionObj.app || "").toLowerCase();
+    if (/\b(back cam(?:era)?|rear cam(?:era)?)\b/i.test(appLower)) {
+      return emptyPhoneAction("see_back_camera", { question: raw });
+    }
+    if (/\bfront cam(?:era)?\b/i.test(appLower)) {
+      return emptyPhoneAction("see_front_camera", { question: raw });
+    }
     const settingMap = [
       ["bluetooth", /\bbluetooth\b/],
       ["wifi", /\b(wi-?fi|wifi|internet)\b/],
@@ -1470,7 +1486,6 @@ async function executeServerTool(toolObj, originalMessage, { fullAgent = false, 
         contextBlock: `Website generation failed (${genErr?.message || "unknown error"}). Apologize briefly without robotic phrasing and offer to retry.`
       };
     }
-
     const savedSlug = await saveSiteToStore({
       slug: targetSlug,
       title: targetTitle,
@@ -1616,6 +1631,12 @@ function tryDirectAgentOrVoiceIntent(message, v3Agent) {
   if (/\b(morning briefing|daily briefing|jarvis briefing|status briefing|give me a briefing)\b/i.test(lower)) {
     return { action: emptyPhoneAction("morning_briefing"), reply: null };
   }
+  if (/\b(back cam(?:era)?|rear cam(?:era)?)\b/i.test(lower) && !/\bcamera app\b/i.test(lower)) {
+    return { action: emptyPhoneAction("see_back_camera", { question: raw }), reply: null };
+  }
+  if (/\bfront cam(?:era)?\b/i.test(lower) && !/\bcamera app\b/i.test(lower)) {
+    return { action: emptyPhoneAction("see_front_camera", { question: raw }), reply: null };
+  }
 
   if (v3Agent) {
     const multiAppMatch = raw.match(/^(?:please\s+)?open\s+([a-z0-9 ._-]{2,24})\s+(?:and|then|&)\s+(.+)$/i);
@@ -1669,6 +1690,7 @@ function tryDirectAgentOrVoiceIntent(message, v3Agent) {
   }
   return null;
 }
+
 async function runAssistBrain(message, options = {}) {
   const {
     allowActions = true,
@@ -1721,6 +1743,7 @@ async function runAssistBrain(message, options = {}) {
     notifications,
     languagePref
   });
+
   const historyMsgs = recentMessages
     .filter((m) => {
       const c = String(m.content || "").trim();
@@ -1758,6 +1781,7 @@ async function runAssistBrain(message, options = {}) {
       }
       throw loopErr;
     }
+
     const parsed = extractFirstJsonObject(raw);
 
     if (allowActions && v3Agent && parsed && parsed.agentGoal && String(parsed.agentGoal).trim()) {
@@ -1838,7 +1862,8 @@ async function runAssistBrain(message, options = {}) {
         [
           {
             role: "system",
-            content: `${BASE_SYSTEM_PROMPT}\n${langLine ? langLine + "\n" : ""}${fullAgent ? "Respond directly to Rakesh in 1-3 crisp spoken sentences, zero markdown, zero JSON." : "Answer Rakesh naturally and clearly without JSON."}${lastToolContext ? "\n\n" + lastToolContext : ""}`
+            content: `${BASE_SYSTEM_PROMPT}
+${langLine ? langLine + "\n" : ""}${fullAgent ? "Respond directly to Rakesh in 1-3 crisp spoken sentences, zero markdown, zero JSON." : "Answer Rakesh naturally and clearly without JSON."}${lastToolContext ? "\n\n" + lastToolContext : ""}`
           },
           ...historyMsgs.slice(-6),
           { role: "user", content: message }
@@ -1885,23 +1910,19 @@ function toDataUrl(imageInput) {
           ? imageInput.image
           : "";
   if (!raw) return null;
-
   const mimeType = ALLOWED_MIME_TYPES.includes(imageInput?.mimeType)
     ? imageInput.mimeType
     : "image/jpeg";
-
   let cleanBase64 = raw;
   const marker = "base64,";
   const idx = cleanBase64.indexOf(marker);
   if (idx !== -1) cleanBase64 = cleanBase64.substring(idx + marker.length);
-
   if (cleanBase64.length > 12 * 1024 * 1024) return "TOO_LARGE";
   return `data:${mimeType};base64,${cleanBase64}`;
 }
 
 async function askVision(message, liveDataUrl, refDataUrl, saveFace) {
   const isChessOrGame = /\b(chess|move|board|checkmate|queen|knight|bishop|rook|pawn|ludo|game|play|next|strategy|puzzle|sudoku)\b/i.test(message);
-
   if (isChessOrGame && !saveFace && !refDataUrl) {
     try {
       const chessSys = `You are Vamshi, Rakesh's sharp JARVIS-style game co-pilot looking at his phone screen.
@@ -2158,40 +2179,39 @@ async function planAutonomousAgentStep({
   image = null,
   languagePref = ""
 }) {
-  const stepPrompt = `You are Vamshi, Rakesh's autonomous Android UI co-pilot executing step ${step} of ${maxSteps}.
+  const stepPrompt = `Vamshi Android Agent — Step ${step}/${maxSteps}.
 GOAL: ${goal}
-SCREEN RESOLUTION: ${screenWidth}x${screenHeight}
-CURRENT FOREGROUND PACKAGE: ${fgPackage || "unknown"}
-HISTORY OF PREVIOUS STEPS:
-${Array.isArray(history) && history.length ? history.slice(-8).join("\n") : "(none yet)"}
+SCREEN: ${screenWidth}x${screenHeight} | PKG: ${fgPackage || "unknown"}
+HISTORY:
+${Array.isArray(history) && history.length ? history.slice(-6).join("\n") : "(none)"}
 
-VISIBLE INTERACTIVE UI TREE (nodes show index, type, text/desc, id, and center coordinates @(x,y)):
-${String(uiTree || "(empty UI tree)").slice(0, 4800)}
+UI TREE (type, label, coords @(x,y)):
+${String(uiTree || "(empty)").slice(0, 3400)}
 
-VISIBLE SCREEN TEXT SUMMARY:
-${String(screenText || "(none)").slice(0, 1500)}
+SCREEN TEXT:
+${String(screenText || "(none)").slice(0, 950)}
 
-AVAILABLE ACTIONS (output ONE valid JSON object ONLY — NEVER plain text):
-- {"done":false,"thought":"opening app","action":{"type":"open_app","app":"Spotify"}}
-- {"done":false,"thought":"tapping search","action":{"type":"tap_text","text":"Search"}}
-- {"done":false,"thought":"tapping icon at coords","action":{"type":"tap_xy","x":540,"y":1200}}
-- {"done":false,"thought":"typing query","action":{"type":"type_text","text":"Believer","x":540,"y":180,"submit":true}}
-  (Coordinates @(x,y) in UI tree are exact ${screenWidth}x${screenHeight} pixels; ALWAYS pass [input]'s @(x,y) into type_text!)
-- {"done":false,"thought":"scrolling down","action":{"type":"scroll_screen","direction":"down"}} ("up"|"down"|"left"|"right")
-- {"done":false,"thought":"going back","action":{"type":"go_back"}}
-- {"done":false,"thought":"waiting for app to load","action":{"type":"wait","ms":1500}}
-- {"done":false,"thought":"toggling setting","action":{"type":"change_setting","setting":"wifi|bluetooth|hotspot|brightness|dark_mode","value":"open|on|off"}}
-- {"done":false,"thought":"opening URL","action":{"type":"open_url","url":"https://..."}}
-- {"done":true,"thought":"goal complete","reply":"Concise 1-sentence confirmation for Rakesh${isTeluguPreference(languagePref) ? " in pure Telugu script" : ""}."}
-- {"done":false,"action":{"type":"fail"},"reply":"Honest 1-sentence reason why this step is blocked."}
+ACTIONS (return ONE raw JSON object only):
+- {"done":false,"thought":"...","action":{"type":"open_app","app":"Spotify"}}
+- {"done":false,"thought":"...","action":{"type":"tap_text","text":"Search"}}
+- {"done":false,"thought":"...","action":{"type":"tap_xy","x":540,"y":1200}}
+- {"done":false,"thought":"...","action":{"type":"type_text","text":"query","x":540,"y":180,"submit":false}}
+- {"done":false,"thought":"...","action":{"type":"youtube_play_first"}}
+- {"done":false,"thought":"...","action":{"type":"scroll_screen","direction":"down"}}
+- {"done":false,"thought":"...","action":{"type":"go_back"}}
+- {"done":false,"thought":"...","action":{"type":"wait","ms":1500}}
+- {"done":false,"thought":"...","action":{"type":"change_setting","setting":"wifi|bluetooth|hotspot|brightness|dark_mode","value":"open|on|off"}}
+- {"done":false,"thought":"...","action":{"type":"open_url","url":"https://..."}}
+- {"done":true,"thought":"done","reply":"1-sentence confirmation${isTeluguPreference(languagePref) ? " in Telugu" : ""}."}
+- {"done":false,"action":{"type":"fail"},"reply":"1-sentence reason blocked."}
 
-STRICT RULES:
-1) NEVER mark "done":true just because the app opened! Only return "done":true AFTER the UI tree/screen text/screenshot proves the full goal (search results loaded, song playing, item found, button clicked) actually happened.
-2) If CURRENT FOREGROUND PACKAGE is "com.vamshi.ai" and the goal targets another app, output {"done":false,"thought":"launching target app","action":{"type":"open_app","app":"<target app>"}} (or "wait" if open_app just ran). NEVER tap inside com.vamshi.ai for another app's goal!
-3) Searching inside an app usually takes 2-3 steps: first tap the Search tab/icon/bar (tap_text or tap_xy), wait for the [input] box to appear on the next step, THEN call type_text with the [input] box's (x,y) and submit:true, THEN tap the result if needed.
-4) If previous step failed with "No active input field", tap the Search icon/bar (tap_text or tap_xy) first instead of retrying type_text blindly.
-5) NEVER repeat the exact same failed action twice in a row — try tap_xy on coordinates from UI tree/screenshot, scroll_screen, or go_back instead.
-6) Never confirm destructive payments or bank transfers automatically — return {"done":false,"action":{"type":"fail"},"reply":"Screen is ready for your manual payment confirmation, sir."} on checkout/UPI PIN screens.`;
+RULES:
+1) NEVER mark done:true just because app opened or search loaded! Wait until video plays or message is sent.
+2) If PKG is "com.vamshi.ai", launch target app via open_app (or wait). Never tap com.vamshi.ai UI for external goals.
+3) YOUTUBE: When on YouTube search results and goal says play/watch, use {"action":{"type":"youtube_play_first"}} (or tap_xy on the largest [card] below top search bar — NEVER tap top search bar!). Only mark done:true AFTER player/Pause/Seek bar appears.
+4) WHATSAPP: First tap the top search pill ("Ask Meta AI or Search" or "Search" or search icon @(x,y)). On next step when [input] appears, call type_text with the contact name, [input] @(x,y), and submit:false so matching chats filter cleanly! Then tap the matching chat row, type message into chat box, and tap Send.
+5) If previous step said "No active input field", tap the search/input bar first before calling type_text. Never repeat an identical failed action twice.
+6) Never auto-confirm UPI/payments — return fail on checkout/PIN screens.`;
 
   let normalized = null;
   const liveDataUrl = image ? toDataUrl(image) : null;
@@ -2309,17 +2329,22 @@ app.post("/briefing", async (req, res) => {
 });
 
 app.post("/agent-step", async (req, res) => {
+  const goal = String(req.body?.goal || "").trim();
+  const step = toIntOr(req.body?.step, 1);
+  const maxSteps = toIntOr(req.body?.maxSteps, 10);
+  const history = Array.isArray(req.body?.history) ? req.body.history : [];
+  const fgPackage = String(req.body?.fgPackage || "");
+
   try {
-    const goal = String(req.body?.goal || "").trim();
     if (!goal) {
       return res.status(400).json({ done: false, action: { type: "fail" }, reply: "Missing agent goal." });
     }
     const result = await planAutonomousAgentStep({
       goal,
-      step: toIntOr(req.body?.step, 1),
-      maxSteps: toIntOr(req.body?.maxSteps, 10),
-      history: Array.isArray(req.body?.history) ? req.body.history : [],
-      fgPackage: String(req.body?.fgPackage || ""),
+      step,
+      maxSteps,
+      history,
+      fgPackage,
       uiTree: String(req.body?.uiTree || ""),
       screenText: String(req.body?.screenText || ""),
       screenWidth: toIntOr(req.body?.screenWidth, 1080),
@@ -2329,7 +2354,26 @@ app.post("/agent-step", async (req, res) => {
     });
     res.json(result);
   } catch (error) {
-    console.error("Agent step error:", error);
+    console.error("Agent step error:", error?.message || error);
+    const ytPlayGoal = fgPackage === "com.google.android.youtube" && /\b(play|watch)\b/i.test(goal);
+    const triedYtPlay = history.some((h) => String(h).includes("youtube_play_first"));
+    if (ytPlayGoal && !triedYtPlay) {
+      return res.json({
+        done: false,
+        thought: "Playing first YouTube video",
+        action: { type: "youtube_play_first" },
+        reply: ""
+      });
+    }
+    const alreadyWaited = history.some((h) => String(h).includes("Planner pause retry"));
+    if (step < maxSteps && !alreadyWaited) {
+      return res.json({
+        done: false,
+        thought: "Planner pause retry",
+        action: { type: "wait", ms: 2000 },
+        reply: ""
+      });
+    }
     res.json({
       done: false,
       thought: "Step error",
