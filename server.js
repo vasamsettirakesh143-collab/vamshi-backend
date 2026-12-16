@@ -12,7 +12,7 @@ const app = express();
 app.use(cors());
 app.use(express.json({ limit: "20mb" }));
 
-const groq = new Groq({ apiKey: process.env.GROQ_API_KEY, maxRetries: 0, timeout: 12000 });
+const groq = new Groq({ apiKey: process.env.GROQ_API_KEY, maxRetries: 0, timeout: 20000 });
 
 const PUBLIC_BASE_URL = (
   process.env.RENDER_EXTERNAL_URL || "https://vamshi-backend-y6ja.onrender.com"
@@ -24,15 +24,15 @@ const DEFAULT_GITHUB_OWNER = (
 
 const BRAIN_MODELS = [
   "llama-3.3-70b-versatile",
-  "meta-llama/llama-4-scout-17b-16e-instruct",
-  "openai/gpt-oss-20b",
+  "qwen/qwen3.8-27b",
   "llama-3.1-8b-instant",
+  "openai/gpt-oss-20b",
   "openai/gpt-oss-120b"
 ];
 
 const CODE_MODELS = [
   "llama-3.3-70b-versatile",
-  "meta-llama/llama-4-scout-17b-16e-instruct",
+  "qwen/qwen3.8-27b",
   "openai/gpt-oss-120b",
   "openai/gpt-oss-20b"
 ];
@@ -105,8 +105,8 @@ const V3_EXTRA_ACTIONS = [
 const ALLOWED_MIME_TYPES = ["image/jpeg", "image/png", "image/webp"];
 
 const VISION_MODELS = [
-  "meta-llama/llama-4-scout-17b-16e-instruct",
-  "meta-llama/llama-4-maverick-17b-16e-instruct"
+  "qwen/qwen3.8-27b",
+  "meta-models/muse-spark-open"
 ];
 
 const BASE_SYSTEM_PROMPT = `You are Vamshi, Rakesh's sharp, witty, fiercely loyal JARVIS-style personal AI partner.
@@ -369,17 +369,49 @@ function cleanGeneratedHtml(raw) {
   return html.trim();
 }
 
+function stripThinkBlocks(text) {
+  return String(text || "")
+    .replace(/<think>[\s\S]*?<\/think>/gi, "")
+    .replace(/<\/?think>/gi, "")
+    .trim();
+}
+
+function buildGroqCompletionExtras(model, maxTokens, jsonMode = false) {
+  const m = String(model || "").toLowerCase();
+  let effectiveMaxTokens = Number(maxTokens) || 512;
+  let useJsonMode = Boolean(jsonMode);
+  const extras = {};
+
+  if (m.startsWith("qwen/qwen3.8")) {
+    extras.reasoning_effort = "none";
+  } else if (m.startsWith("meta-models/muse-spark")) {
+    extras.reasoning_effort = "low";
+    effectiveMaxTokens = Math.max(effectiveMaxTokens, 900);
+  } else if (m.startsWith("openai/gpt-oss")) {
+    extras.reasoning_effort = "low";
+    effectiveMaxTokens = Math.max(effectiveMaxTokens, 900);
+    useJsonMode = false;
+  }
+
+  extras.max_completion_tokens = effectiveMaxTokens;
+  if (useJsonMode) {
+    extras.response_format = { type: "json_object" };
+  }
+  return { extras, usedJsonFormat: useJsonMode };
+}
+
 async function callCodeModelWithFallback(messages, maxTokens = 6000) {
   let lastError = null;
   for (const model of CODE_MODELS) {
     try {
+      const { extras } = buildGroqCompletionExtras(model, maxTokens, false);
       const resp = await groq.chat.completions.create({
         model,
         messages,
         temperature: 0.3,
-        max_completion_tokens: maxTokens
+        ...extras
       });
-      const text = resp.choices?.[0]?.message?.content?.trim();
+      const text = stripThinkBlocks(resp.choices?.[0]?.message?.content);
       if (text) return text;
     } catch (error) {
       lastError = error;
@@ -1040,7 +1072,7 @@ RULES:
 2) Exact snake_case action names ONLY (e.g. "create_file", "list_files", "search_files", "change_setting", "set_voice", "morning_briefing").
 3) Settings (bluetooth, wifi, brightness, display, dark mode, silent/ringer, battery, location) MUST use "change_setting", NEVER "open_app".
 4) Notes & phone files ("take/create/save a note", "list/open Downloads/Documents", "search/find file") MUST use "create_file", "list_files", "search_files", "read_file" — NEVER "open_app".
-5) If the user asks to open an app AND search/play/tap/send/order/watch/check inside it (or says "play X on Spotify", "search X on Amazon"), ALWAYS return {"agentGoal":"<full task>","action":"open_app","app":"<app name>"} instead of plain "open_app".
+5) If the user asks to open an app AND search/play/tap/send/order/watch/check inside it (or says "play X on Spotify", "search X on Amazon"), ALWAYS return {"agentGoal":"<full task>","action":"open_app","app":"<app name>"} instead of plain "open_app". Exception: for WhatsApp with a specific contact and message, prefer {"action":"whatsapp","contact":"...","message":"..."} since it opens the chat directly and auto-sends.
 6) Normal chatting/questions ALWAYS return {"reply":"..."} (NEVER use "type_text" for chatting!).
 
 ${phoneToolsBlock ? phoneToolsBlock + "\n\n" : ""}${serverToolsBlock}`;
@@ -1101,7 +1133,38 @@ function compactGroqError(model, err) {
 }
 
 const disabledBrainModels = new Map();
+const disabledVisionModels = new Map();
 const DISABLED_MODEL_COOLDOWN_MS = 30 * 60 * 1000;
+const RATE_LIMIT_COOLDOWN_MS = 20 * 1000;
+
+function recordModelFailureCooldown(map, model, error) {
+  const status = Number(error?.status || 0);
+  const errText = String(error?.message || "");
+  if (
+    status === 404 ||
+    status === 403 ||
+    errText.includes("model_not_found") ||
+    errText.includes("model_decommissioned")
+  ) {
+    map.set(model, Date.now() + DISABLED_MODEL_COOLDOWN_MS);
+    return true;
+  }
+  if (status === 429 || errText.includes("rate_limit")) {
+    map.set(model, Date.now() + RATE_LIMIT_COOLDOWN_MS);
+    return true;
+  }
+  return false;
+}
+
+function getActiveVisionCandidates() {
+  const now = Date.now();
+  let candidates = VISION_MODELS.filter((m) => (disabledVisionModels.get(m) || 0) <= now);
+  if (candidates.length === 0) {
+    disabledVisionModels.clear();
+    candidates = VISION_MODELS;
+  }
+  return candidates;
+}
 
 async function callBrainWithFallback(messages, { temperature = 0.25, jsonMode = false, maxTokens = 700 } = {}) {
   const errors = [];
@@ -1113,49 +1176,46 @@ async function callBrainWithFallback(messages, { temperature = 0.25, jsonMode = 
   }
 
   for (const model of candidates) {
+    const { extras, usedJsonFormat } = buildGroqCompletionExtras(model, maxTokens, jsonMode);
     try {
       const payload = {
         model,
         messages,
         temperature,
-        max_completion_tokens: maxTokens
+        ...extras
       };
-      if (jsonMode) {
-        payload.response_format = { type: "json_object" };
-      }
       const resp = await groq.chat.completions.create(payload);
-      const text = resp.choices?.[0]?.message?.content?.trim();
+      const text = stripThinkBlocks(resp.choices?.[0]?.message?.content);
       if (text) return text;
+      errors.push(compactGroqError(model, "empty_response"));
     } catch (error) {
       const rescued = rescueFailedGroqToolCall(error);
       if (rescued) return rescued;
       const msg = compactGroqError(model, error);
       errors.push(msg);
-      console.warn(`Brain model ${model} failed (json=${jsonMode}):`, error?.message || error);
+      console.warn(`Brain model ${model} failed (json=${usedJsonFormat}):`, error?.message || error);
+      if (recordModelFailureCooldown(disabledBrainModels, model, error)) {
+        continue;
+      }
       const status = Number(error?.status || 0);
       const errText = String(error?.message || "");
-      if (status === 404 || errText.includes("model_not_found")) {
-        disabledBrainModels.set(model, Date.now() + DISABLED_MODEL_COOLDOWN_MS);
-        continue;
-      }
-      if (status === 429 || errText.includes("rate_limit")) {
-        disabledBrainModels.set(model, Date.now() + 18000);
-        continue;
-      }
-      const shouldRetryPlain = jsonMode && (status === 400 || (!status && !String(error?.message || "").includes("429")));
+      const shouldRetryPlain = usedJsonFormat && (status === 400 || (!status && !errText.includes("429")));
       if (shouldRetryPlain) {
         try {
+          const { extras: plainExtras } = buildGroqCompletionExtras(model, maxTokens, false);
           const retryResp = await groq.chat.completions.create({
             model,
             messages,
             temperature,
-            max_completion_tokens: maxTokens
+            ...plainExtras
           });
-          const retryText = retryResp.choices?.[0]?.message?.content?.trim();
+          const retryText = stripThinkBlocks(retryResp.choices?.[0]?.message?.content);
           if (retryText) return retryText;
+          errors.push(compactGroqError(model + "(plain)", "empty_response"));
         } catch (retryErr) {
           const rescuedRetry = rescueFailedGroqToolCall(retryErr);
           if (rescuedRetry) return rescuedRetry;
+          recordModelFailureCooldown(disabledBrainModels, model, retryErr);
           const retryMsg = compactGroqError(model + "(plain)", retryErr);
           errors.push(retryMsg);
           console.warn(`Brain model ${model} retry failed:`, retryErr?.message || retryErr);
@@ -1263,7 +1323,6 @@ const ACTION_ALIASES = {
   briefing: "morning_briefing",
   waitaction: "wait"
 };
-
 function normalizePhoneAction(parsed, allowedActions) {
   if (!parsed || typeof parsed !== "object") return null;
   if (parsed.action && typeof parsed.action === "object" && !Array.isArray(parsed.action)) {
@@ -1645,7 +1704,7 @@ function tryDirectAgentOrVoiceIntent(message, v3Agent) {
       const restTask = multiAppMatch[2].trim();
       const isSystemTarget = /\b(setting|settings|bluetooth|wifi|wi-fi|files?|downloads?|documents?)\b/i.test(targetApp);
       const isPlainYtSearch = /^youtube$/i.test(targetApp) && /^(?:search|find)\b/i.test(restTask) && !/\b(play|watch|open|first|click|tap)\b/i.test(restTask);
-      const isWhatsAppDirect = /^whatsapp$/i.test(targetApp) && /\b(?:send|message|tell|text)\b/i.test(restTask);
+      const isWhatsAppDirect = /^whatsapp$/i.test(targetApp) && /\b(?:send|message|msg|tell|text)\b/i.test(restTask);
       if (/^youtube$/i.test(targetApp) && /^(?:play|watch)\b/i.test(restTask)) {
         const ytQuery = restTask.replace(/^(?:play|watch)\s+/i, "").trim();
         return {
@@ -1933,8 +1992,9 @@ If this is a Chess board:
 Return ONLY valid JSON: {"isChess":true_or_false,"fen":"","advice":"spoken recommendation"}`;
 
       let rawChess = "";
-      for (const model of VISION_MODELS) {
+      for (const model of getActiveVisionCandidates()) {
         try {
+          const { extras } = buildGroqCompletionExtras(model, 550, false);
           const resp = await groq.chat.completions.create({
             model,
             messages: [
@@ -1948,12 +2008,13 @@ Return ONLY valid JSON: {"isChess":true_or_false,"fen":"","advice":"spoken recom
               }
             ],
             temperature: 0.2,
-            max_completion_tokens: 550
+            ...extras
           });
-          rawChess = resp.choices?.[0]?.message?.content?.trim() || "";
+          rawChess = stripThinkBlocks(resp.choices?.[0]?.message?.content);
           if (rawChess) break;
         } catch (err) {
-          console.warn("Game vision model failed:", model, err.message);
+          recordModelFailureCooldown(disabledVisionModels, model, err);
+          console.warn("Game vision model failed:", model, err?.message || err);
         }
       }
 
@@ -2006,8 +2067,9 @@ Return ONLY valid JSON: {"isChess":true_or_false,"fen":"","advice":"spoken recom
   }
 
   let lastError = null;
-  for (const model of VISION_MODELS) {
+  for (const model of getActiveVisionCandidates()) {
     try {
+      const { extras } = buildGroqCompletionExtras(model, 450, false);
       const response = await groq.chat.completions.create({
         model,
         messages: [
@@ -2015,13 +2077,14 @@ Return ONLY valid JSON: {"isChess":true_or_false,"fen":"","advice":"spoken recom
           { role: "user", content }
         ],
         temperature: 0.35,
-        max_completion_tokens: 450
+        ...extras
       });
-      const reply = response.choices?.[0]?.message?.content?.trim();
+      const reply = stripThinkBlocks(response.choices?.[0]?.message?.content);
       if (reply) return sanitizeSpokenText(reply);
     } catch (error) {
       lastError = error;
-      console.error("Vision model failed: " + model, error.message);
+      recordModelFailureCooldown(disabledVisionModels, model, error);
+      console.error("Vision model failed: " + model, error?.message || error);
     }
   }
 
@@ -2209,15 +2272,16 @@ RULES:
 1) NEVER mark done:true just because app opened or search loaded! Wait until video plays or message is sent.
 2) If PKG is "com.vamshi.ai", launch target app via open_app (or wait). Never tap com.vamshi.ai UI for external goals.
 3) YOUTUBE: When on YouTube search results and goal says play/watch, use {"action":{"type":"youtube_play_first"}} (or tap_xy on the largest [card] below top search bar — NEVER tap top search bar!). Only mark done:true AFTER player/Pause/Seek bar appears.
-4) WHATSAPP: First tap the top search pill ("Ask Meta AI or Search" or "Search" or search icon @(x,y)). On next step when [input] appears, call type_text with the contact name, [input] @(x,y), and submit:false so matching chats filter cleanly! Then tap the matching chat row, type message into chat box, and tap Send.
+4) WHATSAPP: First tap the top search pill ("Ask Meta AI or Search" or "Search" or search icon @(x,y)). On next step when [input] appears, call type_text with the contact name, [input] @(x,y), and submit:false so matching chats filter cleanly! Then tap the matching chat row, type message into chat box with submit:true (or then call tap_text "Send"). Only mark done:true once the message is sent and no unsent text remains in the box.
 5) If previous step said "No active input field", tap the search/input bar first before calling type_text. Never repeat an identical failed action twice.
 6) Never auto-confirm UPI/payments — return fail on checkout/PIN screens.`;
 
   let normalized = null;
   const liveDataUrl = image ? toDataUrl(image) : null;
   if (liveDataUrl && liveDataUrl !== "TOO_LARGE") {
-    for (const vModel of VISION_MODELS) {
+    for (const vModel of getActiveVisionCandidates()) {
       try {
+        const { extras } = buildGroqCompletionExtras(vModel, 350, false);
         const resp = await groq.chat.completions.create({
           model: vModel,
           messages: [
@@ -2231,13 +2295,14 @@ RULES:
             }
           ],
           temperature: 0.15,
-          max_completion_tokens: 350
+          ...extras
         });
-        const rawVision = resp.choices?.[0]?.message?.content?.trim() || "";
+        const rawVision = stripThinkBlocks(resp.choices?.[0]?.message?.content);
         normalized = normalizeAgentStepResponse(rawVision);
         if (normalized) break;
       } catch (err) {
-        console.warn("Agent vision model failed:", vModel, err.message);
+        recordModelFailureCooldown(disabledVisionModels, vModel, err);
+        console.warn("Agent vision model failed:", vModel, err?.message || err);
       }
     }
   }
